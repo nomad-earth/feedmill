@@ -3,7 +3,8 @@
 
 Scans tracked files for e-mail addresses and machine names, and checks commit
 metadata for non-noreply authors. Documentation placeholders (example.com/.org/.net)
-and the GitHub noreply domain are allowed. Exit code 1 on any violation.
+and the GitHub noreply domain are allowed by exact domain match. Exit code 1 on any
+violation.
 """
 import re
 import subprocess
@@ -11,9 +12,36 @@ import sys
 
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 HOST = re.compile(r"\b[A-Za-z0-9_-]+\.(?:local|lan)\b")
-ALLOW_DOMAINS = ("users.noreply.github.com", "example.com", "example.org",
-                 "example.net", "localhost")
-SKIP_FILES = {"tools/privacy_check.py"}
+ALLOW_EXACT_DOMAINS = frozenset({
+    "users.noreply.github.com",
+    "example.com",
+    "example.org",
+    "example.net",
+    "localhost",
+})
+# Documentation reserved domains may also appear as subdomains such as
+# docs.example.com. The dot boundary prevents notexample.com from matching.
+ALLOW_SUBDOMAIN_ROOTS = frozenset({"example.com", "example.org", "example.net"})
+SKIP_FILES = {
+    "tools/privacy_check.py",
+    # The tests intentionally contain rejected lookalike addresses as fixtures.
+    "tests/test_privacy_check.py",
+}
+
+
+def email_domain(addr):
+    """Return the normalized domain part of an e-mail-like string."""
+    return addr.rsplit("@", 1)[-1].strip().lower().rstrip(".")
+
+
+def domain_allowed(domain):
+    if domain in ALLOW_EXACT_DOMAINS:
+        return True
+    return any(domain.endswith("." + root) for root in ALLOW_SUBDOMAIN_ROOTS)
+
+
+def email_allowed(addr):
+    return domain_allowed(email_domain(addr))
 
 
 def tracked():
@@ -33,7 +61,7 @@ def scan_tree():
         text = re.sub(r"`[^`\n]*`", "", text)
         for m in EMAIL.finditer(text):
             addr = m.group(0)
-            if not addr.endswith(ALLOW_DOMAINS):
+            if not email_allowed(addr):
                 bad.append("%s: e-mail %s" % (path, addr))
         for m in HOST.finditer(text):
             bad.append("%s: host name %s" % (path, m.group(0)))
@@ -49,9 +77,9 @@ def scan_commits(rng):
     bad = []
     for line in out.splitlines():
         for addr in line.split("|"):
-            if not addr or addr.endswith("users.noreply.github.com"):
+            if not addr:
                 continue
-            if addr.endswith(ALLOW_DOMAINS) or addr.startswith(("action@", "github-actions")):
+            if email_allowed(addr) or addr.startswith(("action@", "github-actions")):
                 continue
             bad.append("commit metadata: %s" % addr)
     return bad

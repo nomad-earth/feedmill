@@ -1,8 +1,9 @@
 # feedmill toolkit
 
 A small, dependency-free companion toolkit for RSS/Atom → EPUB periodical pipelines.
-It handles the part that sits *after* the book is built, and is stack-agnostic: any
-reader that consumes EPUB can be plugged in.
+The EPUB post-processing and ledger tools work with EPUB files independently of the
+reader; the included capture/delivery workflows are currently wired for a
+KindleEar-compatible deployment.
 
 - **EPUB sanitiser** — strips mobile viewport metas, external links, unsafe tags;
   repairs malformed pages; normalises language metadata and CSS so the file survives
@@ -23,9 +24,11 @@ a private data directory (see "Running the production pipeline from this repo").
 ## Privacy rules
 
 This repository is public: **no personal e-mail, name, host name, credentials or
-subscription data may be committed.** The rule and its CI check live in
-[`PRIVACY.md`](PRIVACY.md) and `tools/privacy_check.py`; the `privacy` workflow fails
-the build when either the tree or the commit metadata breaks it.
+subscription data may be committed.** The full policy lives in
+[`PRIVACY.md`](PRIVACY.md). The `privacy` workflow runs
+`tools/privacy_check.py`, a narrow first-pass check that currently covers
+allowlisted email domains, `.local`/`.lan` hostnames, and commit email metadata; it
+is not a complete secret or subscription-data scanner.
 
 ## Quick start
 
@@ -34,7 +37,7 @@ python3 tools/make_fixture.py                     # build the sample EPUB
 python3 scripts/demo_build.py \
     --input tests/fixtures/sample.epub \
     --output out/demo.epub
-python3 -m unittest discover -s tests -v          # 15 tests, no network, no secrets
+python3 -m unittest discover -s tests -v          # 19 tests, no network, no secrets
 ```
 
 `demo_build.py` writes the rebuilt EPUB and prints a JSON report
@@ -65,11 +68,10 @@ See `examples/pipeline-example.yml` for a GitHub Actions shape.
 
 ## Scope and honesty
 
-- These are the same scripts a downstream deployment actually runs; the code is
-  published as-is, with the fixture standing in for a real digest.
-- The code here is the same code a downstream deployment runs. Subscription lists,
-  the feed archive, mailbox address and tokens are injected at runtime from a private
-  data directory; none of them live in this repository.
+- The scripts and workflows here are the same code a downstream deployment runs,
+  with synthetic fixtures standing in for real digests. Subscription lists, the feed
+  archive, mailbox address and tokens are injected at runtime from a private data
+  directory; none of them live in this repository.
 - Site-specific parsers and the "no RSS, parse the list page" source table are loaded
   from `sources/plugins.py` / `sources/sites.json` at runtime. A bare checkout therefore
   runs the generic RSS/Atom path only, and the bundled example uses synthetic fixtures.
@@ -95,5 +97,8 @@ feeds (`feeds/`), the KindleEar database and its credentials, the dedup ledger,
 covers, and logs. Set `KE_REPO_ROOT` / `KE_FEED_DIR` / `KE_SOURCES_JSON` to point the
 scripts at that data directory.
 
-`tools/emit_masks.py` emits `::add-mask::` for every source title and URL found in
-those files, so Actions logs show `***` instead of the subscription list.
+`tools/emit_masks.py` emits `::add-mask::` for every source title, URL and mailbox
+address found in those files, so the live Actions log display shows `***` instead of
+those values. Masking does not rewrite log files saved to disk, so the workflow does
+not upload `deliver.log` as a public artifact; its troubleshooting tail is written to
+the private data repository.

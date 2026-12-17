@@ -3,7 +3,8 @@ name: kindle-daily-deliver
 # 本仓库是完整可跑的流水线本体：抓取解析、出书、发信、后处理脚本都在 scripts/。
 # workflow 只在「本仓库」执行代码；私有数据仓库仅提供数据（源清单、归档 feed、
 # KindleEar 数据库、账本、封面），通过 secret 里的 token 克隆到 work/，跑完把
-# 账本与成品推回私有仓库。日志里的源名称/地址统一经 ::add-mask:: 脱敏。
+# 账本与成品推回私有仓库。Actions 显示日志经 ::add-mask:: 打码；deliver.log
+# 不作为公开 artifact 上传，排障尾部写回私有数据仓。
 
 on:
   schedule:
@@ -230,7 +231,7 @@ jobs:
             echo "本次没有产生发送记录，不写入成功日期"
           fi
 
-      - name: 日志留痕
+      - name: 日志留痕（仅写回私有数据仓）
         if: always() && steps.gate.outputs.run == 'true'
         working-directory: work
         continue-on-error: true
@@ -241,6 +242,9 @@ jobs:
           git commit -m "log: 投递日志 $(date -u '+%F %T')" || true
           git -c rebase.autoStash=true pull --rebase -q origin main || true
           git push -q origin main || echo "::warning::日志留痕推送失败"
+
+      # 不增加 upload-artifact 步骤：::add-mask:: 只改变 Actions 实时显示流，
+      # 不会清洗 tee 落盘的 deliver.log。排障尾部由上一步写回私有数据仓。
 
       - name: Permanent archive (GitHub Release)
         if: steps.gate.outputs.run == 'true'
@@ -264,11 +268,3 @@ jobs:
           git commit -m "chore: 投递快照 $(date -u '+%F %T')" || true
           git -c rebase.autoStash=true pull --rebase -q origin main || true
           git push -q origin main || echo "::warning::heartbeat push 失败（不影响已完成的投递）"
-
-      - name: Upload delivery log
-        if: steps.gate.outputs.run == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: deliver-log
-          path: work/deliver.log
-          retention-days: 14
