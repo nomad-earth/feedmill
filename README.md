@@ -20,6 +20,13 @@ This repository ships the fetcher and the delivery patches, but no subscription 
 the registry, feed archive, mailbox address and credentials are supplied at runtime from
 a private data directory (see "Running the production pipeline from this repo").
 
+## Privacy rules
+
+This repository is public: **no personal e-mail, name, host name, credentials or
+subscription data may be committed.** The rule and its CI check live in
+[`PRIVACY.md`](PRIVACY.md) and `tools/privacy_check.py`; the `privacy` workflow fails
+the build when either the tree or the commit metadata breaks it.
+
 ## Quick start
 
 ```bash
