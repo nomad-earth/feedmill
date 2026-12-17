@@ -433,11 +433,11 @@ def sanitize_html_links(html):
 # API 2.0 的 topics/:id/replies 仅对 PRO 开放（匿名直接 401）；但 V1 老接口仍匿名可用：
 #   GET https://www.v2ex.com/api/replies/show.json?topic_id=N   一次返回全部回复（无分页）
 # 所以评论只能在抓取端自己补进 <description>，不动 workflow。
-# 阈值：回复数少于 V2EX_REPLY_MIN 的主题不抓，避免把闲聊灌进简报。
-V2EX_REPLY_MIN = 3        # 同主题回复数门槛
-V2EX_REPLY_SHOW = 30      # 每帖最多渲染多少条评论
-V2EX_REPLY_CHARS = 500    # 单条评论最多保留多少字
-V2EX_REPLY_MAX = 60       # 单次运行最多请求几个主题（老接口约 120 次/小时/IP）
+# 2026-12-17 起：新主题首次入书保留全部非空回复；旧主题发送后的新增回复不追踪。
+V2EX_REPLY_MIN = 1        # 1 = 至少有一条非空回复即渲染；0 条回复仍只保留首帖
+V2EX_REPLY_SHOW = 0       # 0 = 不截断条数
+V2EX_REPLY_CHARS = 0      # 0 = 不截断单条字数
+V2EX_REPLY_MAX = 80       # 限速用单轮主题上限；未完成的下一轮继续，不代表抓全
 _V2EX_TID = re.compile(r"/t/(\d+)")
 _V2EX_HINT = re.compile(r"#reply(\d+)")
 _V2EX_MARK = re.compile(r"<!--v2ex:cnt=(\d+)-->")     # 上次抓到的回复条数（当缓存用）
@@ -452,11 +452,14 @@ _V2EX_NOISE = re.compile(
 # 同一个标题重复出现、正文只是某一楼的一句话。所以这里做两件事：
 #   1) 按 topic id 合并成一条：正文取楼主首帖（/t/<id>.json 的 post_stream.posts[0]）
 #   2) 把 2 楼以后的回复渲染成回帖块，接在正文后面（与 V2EX 同一套块结构）
-# Discourse 的 /t/<id>.json 匿名可读，返回前 20 条帖子（首帖 + 19 楼），足够展示。
-APPINN_REPLY_MIN = 3      # 回帖数（posts_count - 1）低于此门槛就不补回帖块
-APPINN_REPLY_SHOW = 20    # 每帖最多渲染多少条回帖
-APPINN_REPLY_CHARS = 500  # 单条回帖最多保留多少字
-APPINN_REPLY_MAX = 45     # 单次运行最多请求几个主题（Discourse 匿名限速约 60 次/分钟/IP）
+# /t/<id>.json 默认只给前 20 楼；完整楼层 ID 在 post_stream.stream，
+# 再用 /t/<id>/posts.json?post_ids[]=... 分批补齐。私有插件负责实际分页与完整性标记。
+APPINN_REPLY_MIN = 1      # 1 = 至少有一条非空回复即渲染；0 条回复仍只保留首帖
+APPINN_REPLY_SHOW = 0     # 0 = 不截断条数
+APPINN_REPLY_CHARS = 0    # 0 = 不截断单条字数
+APPINN_REPLY_MAX = 80     # 限速用单轮主题上限；未完成的下一轮继续，不代表抓全
+APPINN_POST_BATCH = 20    # Discourse post_ids[] 每批楼层数
+APPINN_POST_REQUEST_SLEEP = 0.35
 _APPINN_TID = re.compile(r"/t/(?:topic/)?(\d+)")
 _APPINN_HINT = re.compile(r"#post_(\d+)")
 _APPINN_MARK = re.compile(r"<!--appinn:cnt=(\d+)-->")
