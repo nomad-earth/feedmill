@@ -82,7 +82,7 @@ _POLICY_ITEM = re.compile(
 
 
 NAV_JUNK = ("登录注册", "全部工具", "举报该产品", "还没有人点赞", "发布者", "发布日期",
-            "新趣集 是连接创新者", "今日热门", "产品管理面板")
+            "今日热门", "产品管理面板")
 
 
 def strip_tags(h):
@@ -542,7 +542,7 @@ def cdata_escape(s):
 
 # ---- 私有插件加载：站点清单（数据）+ 站点专属解析器（代码）----
 def _load_private_layers():
-    global SOURCES, SITE_SOURCES
+    global SOURCES, SITE_SOURCES, NAV_JUNK
     cfg = os.environ.get("KE_SOURCES_JSON") or os.path.join(REPO_ROOT, "sources", "registry.json")
     try:
         with open(cfg, encoding="utf-8") as fh:
@@ -565,6 +565,8 @@ def _load_private_layers():
             exec(compile(open(plug, encoding="utf-8").read(), plug, "exec"), globals())
         except Exception as exc:
             print("[capture_feed] 站点插件加载失败：%s (%s)" % (plug, exc))
+    # 插件可补充导航噪声词（站点专属），必须在 exec 之后合并
+    NAV_JUNK = tuple(NAV_JUNK) + tuple(globals().get("NAV_JUNK_EXTRA") or ())
 _load_private_layers()
 
 def main():

@@ -14,8 +14,9 @@ pipelines. It handles the part that sits *after* the book is built:
   (article cap, TOC anchor + button, configurable window, cover handling). They edit
   anchor points and skip with a warning when an anchor is missing.
 
-Nothing here fetches feeds, holds a subscription list, or sends mail: the pipeline
-that uses this toolkit owns its own feed registry, archive and credentials.
+This repository ships the fetcher and the delivery patches, but no subscription data:
+the registry, feed archive, mailbox address and credentials are supplied at runtime from
+a private data directory (see "Running the production pipeline from this repo").
 
 ## Quick start
 
