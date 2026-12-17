@@ -13,6 +13,7 @@ workflow 在克隆私有数据仓库后调用本脚本，GitHub 会把后续日�
 """
 import json
 import os
+import re
 import sqlite3
 import sys
 
@@ -23,6 +24,34 @@ def emit(value):
     s = str(value or "").strip()
     if len(s) >= MINLEN:
         print("::add-mask::%s" % s)
+
+
+MAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def from_keuser(root):
+    """把用户配置里的邮箱地址（收件地址、SMTP 账号）一并送进 mask。
+
+    只读不打印：值只作为 ::add-mask:: 的参数送出，日志里显示为 ***。
+    """
+    path = os.path.join(root, "data", "kindleear.db")
+    if not os.path.exists(path):
+        return 0
+    n = 0
+    conn = None
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        rows = conn.execute("select base_config from keuser").fetchall()
+        for row in rows:
+            for addr in MAIL_RE.findall(str(row[0] or "")):
+                emit(addr)
+                n += 1
+    except Exception as exc:
+        print("::warning::邮箱脱敏读取失败：%s" % exc)
+    finally:
+        if conn is not None:
+            conn.close()
+    return n
 
 
 def from_registry(root):
@@ -83,8 +112,9 @@ def main():
     a = from_registry(root)
     c = from_sites(root)
     b = from_db(root)
+    m = from_keuser(root)
     # 只报数量，绝不报内容
-    print("已登记脱敏词：RSS 归档源 %d 个、站点源 %d 个、订阅源 %d 行" % (a, c, b))
+    print("已登记脱敏词：RSS 归档源 %d 个、站点源 %d 个、订阅源 %d 行、邮箱 %d 个" % (a, c, b, m))
 
 
 if __name__ == "__main__":
