@@ -22,6 +22,8 @@ ALLOW_EXACT_DOMAINS = frozenset({
 # Documentation reserved domains may also appear as subdomains such as
 # docs.example.com. The dot boundary prevents notexample.com from matching.
 ALLOW_SUBDOMAIN_ROOTS = frozenset({"example.com", "example.org", "example.net"})
+# GitHub's web-flow committer is a mailbox, not a tenant noreply domain.
+ALLOW_EXACT_EMAILS = frozenset({"noreply@github.com"})
 SKIP_FILES = {
     "tools/privacy_check.py",
     # The tests intentionally contain rejected lookalike addresses as fixtures.
@@ -41,6 +43,9 @@ def domain_allowed(domain):
 
 
 def email_allowed(addr):
+    normalized = (addr or "").strip().lower().rstrip(".")
+    if normalized in ALLOW_EXACT_EMAILS:
+        return True
     return domain_allowed(email_domain(addr))
 
 

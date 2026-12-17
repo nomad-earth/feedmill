@@ -16,6 +16,7 @@ class EmailAllowlistTest(unittest.TestCase):
     def test_exact_allowed_domains(self):
         for addr in (
             "288526317+nomad-earth@users.noreply.github.com",
+            "noreply@github.com",
             "doc@example.com",
             "doc@example.org",
             "doc@example.net",
