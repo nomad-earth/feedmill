@@ -379,6 +379,32 @@ jobs:
             --date "${{ steps.gate.outputs.issue_date }}" --ok \
             --message "$(tail -c 1500 /tmp/ledger.out)"
 
+      - name: 推送账本与发送水位
+        if: >-
+          inputs.test != true &&
+          steps.ledger.outcome == 'success'
+        working-directory: work
+        run: |
+          git add -f data/sent_urls.json.gz data/last_send.json data/issues 2>/dev/null || true
+          for f in data/last_build_urls.txt data/last_build_items.jsonl data/last_build_meta.json; do
+            [ -f "$f" ] && git add -f "$f"
+          done
+          if git diff --cached --quiet; then
+            echo "账本无变化需要提交"
+            exit 0
+          fi
+          git commit -m "ledger: 记录 ${{ steps.gate.outputs.issue_date }} 已发身份"
+          for i in 1 2 3 4 5; do
+            if git -c rebase.autoStash=true pull --rebase -q origin main && git push -q origin main; then
+              echo "账本与水位已推送"
+              exit 0
+            fi
+            echo "::warning::账本推送第 $i 次失败，3 秒后重试"
+            sleep 3
+          done
+          echo "::error::账本已在本地生成但推送失败；不能写成功日期，后续哨兵将复用同一期修复"
+          exit 1
+
       - name: 记账失败落状态
         if: failure() && steps.gate.outputs.run == 'true' && inputs.test != true
         working-directory: work
