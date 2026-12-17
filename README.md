@@ -1,16 +1,18 @@
-# rss-to-kindle toolkit
+# feedmill toolkit
 
-A small, dependency-free companion toolkit for **KindleEar-based** RSS → EPUB → Kindle
-pipelines. It handles the part that sits *after* the book is built:
+A small, dependency-free companion toolkit for RSS/Atom → EPUB periodical pipelines.
+It handles the part that sits *after* the book is built, and is stack-agnostic: any
+reader that consumes EPUB can be plugged in.
 
 - **EPUB sanitiser** — strips mobile viewport metas, external links, unsafe tags;
   repairs malformed pages; normalises language metadata and CSS so the file survives
-  the Kindle conversion path.
+  an e-reader conversion path.
 - **Delivery window gate** — computes how far back to fetch from the last successful
   send instead of a hard-coded 24 h, with a 1 h overlap and a 6–36 h clamp.
 - **Dedup ledger** — records the URLs that actually made it into the delivered book,
   so feeds that mangle their timestamps cannot push duplicates.
-- **In-container patches** — small, fail-safe patches for the KindleEar source tree
+- **In-container patches** — small, fail-safe patches for upstream reader source trees
+  (a KindleEar-style tree works out of the box)
   (article cap, TOC anchor + button, configurable window, cover handling). They edit
   anchor points and skip with a warning when an anchor is missing.
 
@@ -56,15 +58,15 @@ See `examples/pipeline-example.yml` for a GitHub Actions shape.
 
 ## Scope and honesty
 
-- These are the scripts a private daily pipeline actually runs; the code is
+- These are the same scripts a downstream deployment actually runs; the code is
   published as-is, with the fixture standing in for a real digest.
-- The code here is the same code a private daily deployment runs. Subscription lists,
+- The code here is the same code a downstream deployment runs. Subscription lists,
   the feed archive, mailbox address and tokens are injected at runtime from a private
   data directory; none of them live in this repository.
 - Site-specific parsers and the "no RSS, parse the list page" source table are loaded
   from `sources/plugins.py` / `sources/sites.json` at runtime. A bare checkout therefore
   runs the generic RSS/Atom path only, and the bundled example uses synthetic fixtures.
-- The KindleEar patches target upstream code at runtime; upstream
+- The in-container patches target upstream code at runtime; upstream
   [KindleEar](https://github.com/cdhigh/KindleEar) is MIT licensed and is **not**
   vendored here.
 - A public CI run of this repository proves the code builds and the tests pass. It

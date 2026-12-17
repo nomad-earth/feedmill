@@ -25,7 +25,7 @@ OPF = """<?xml version="1.0" encoding="UTF-8"?>
     <dc:title>Fixture Digest</dc:title>
     <dc:language>en</dc:language>
     <dc:identifier id="bookid">urn:uuid:00000000-0000-4000-8000-00000000demo</dc:identifier>
-    <dc:creator>rss-to-kindle test fixture</dc:creator>
+    <dc:creator>feedmill test fixture</dc:creator>
   </metadata>
   <manifest>
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
