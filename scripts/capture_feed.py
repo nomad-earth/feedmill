@@ -48,8 +48,8 @@ PAGE_PARSERS = {}
 LOCAL_ONLY = set()
 
 
-SZNEWS_BODY_MAX = 200     # 单次最多补几篇正文（一轮抓不完就下一轮继续补）
-SZNEWS_BODY_MIN = 120     # 正文少于这个汉字数视为没抓到，保留标题兜底
+BODY_FILL_MAX = 200     # 单次最多补几篇正文（一轮抓不完就下一轮继续补）
+BODY_FILL_MIN = 120     # 正文少于这个汉字数视为没抓到，保留标题兜底
 
 
 
@@ -117,8 +117,7 @@ FAIL_RETRY = 2         # 抓取失败重试次数
 OUT_DIR = os.environ.get("KE_FEED_DIR") or os.path.join(REPO_ROOT, "feeds")
 
 # 只能在本机住宅 IP 抓的源：云端（Actions）出口被封，抓了也是空档。
-# 这些源的归档由本机脚本维护（sznews → local_sznews_capture.sh，
-# Substack → local_substack_capture.sh），--all-active 必须绕开它们。
+# 这些源的归档由本机采集脚本维护，--all-active 必须绕开它们（跳过名单见 sources/capture-skip.txt）。
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
@@ -759,9 +758,11 @@ def main():
 
         # 仅住宅/境内 IP 可抓的源：机房 IP 拿不到正文，
         # 所以必须在这一步把正文写进 description，别指望投递端再去抓页面。
-        if parser == "sznews":
+        _cfg0 = cfg or {}
+        if _cfg0.get("body_fill") == "window_rich":
+            _bf = globals().get((_cfg0.get("body_fn") or "") + "_body")
             rich = {k for k, v in merged.items()
-                    if len(re.sub(r'<[^>]+>', '', v.get("description") or "")) >= SZNEWS_BODY_MIN}
+                    if len(re.sub(r'<[^>]+>', '', v.get("description") or "")) >= BODY_FILL_MIN}
 
             # 列表页有 1200+ 条，绝大多数已超出 48 小时归档窗口，
             # 只给窗口内的条目补正文，否则配额全浪费在过期稿上。
@@ -780,24 +781,25 @@ def main():
             for it in [x for x in fetched if _in_window(x)]:
                 if not it.get("link") or it["link"] in rich:
                     continue
-                if n >= SZNEWS_BODY_MAX:
+                if n >= BODY_FILL_MAX:
                     break
                 n += 1
                 try:
-                    body = sznews_body(it["link"])
+                    body = _bf(it["link"])
                 except Exception as e:
                     print("  ! 正文抓取失败 %s: %s" % (it["link"], e))
                     continue
                 text = re.sub(r'<[^>]+>', '', body)
-                if len(text) >= SZNEWS_BODY_MIN:
+                if len(text) >= BODY_FILL_MIN:
                     it["description"] = body
                 else:
                     print("  ! 正文过短(%d字)，保留标题兜底 %s" % (len(text), it["link"]))
             print("  · 正文尝试 %d 篇，命中原站 %d 篇" % (n, len(rich)))
 
-        # 中国气象局「重要天气」：站点在境内、海外出口时通时不通，正文在归档侧一次补齐，
+        # 稀疏源：站点在境内、海外出口时通时不通，正文在归档侧一次补齐，
         # 免得投递端再去抓。条数本来就少（一天一两篇），窗口内全补。
-        if parser == "cma_zhongyao":
+        if _cfg0.get("body_fill") == "window_all":
+            _bf2 = globals().get((_cfg0.get("body_fn") or "") + "_body")
             n = 0
             # 本轮新抓到的条目还没并进 merged，只遍历 merged 会漏补（新稿永远空正文）
             _pmap = {}
@@ -822,7 +824,7 @@ def main():
                 if n >= 30:
                     break
                 try:
-                    body_html = cma_body(it["link"])
+                    body_html = _bf2(it["link"])
                 except Exception as e:
                     print("  ! 正文抓取失败 %s: %s" % (it["link"], e))
                     continue
