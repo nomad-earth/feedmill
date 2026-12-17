@@ -460,6 +460,18 @@ APPINN_REPLY_CHARS = 0    # 0 = 不截断单条字数
 APPINN_REPLY_MAX = 80     # 限速用单轮主题上限；未完成的下一轮继续，不代表抓全
 APPINN_POST_BATCH = 20    # Discourse post_ids[] 每批楼层数
 APPINN_POST_REQUEST_SLEEP = 0.35
+
+# ---- Linux DO：第三方列表 + 官方主题 JSON 分页补全 ----
+# 列表镜像只给摘要；完整分页/限流/账本跳过逻辑由私有插件注入。
+LINUXDO_REPLY_MIN = 1
+LINUXDO_REPLY_SHOW = 0
+LINUXDO_REPLY_CHARS = 0
+LINUXDO_REPLY_MAX = 160
+LINUXDO_ENRICH_HOURS = 36
+LINUXDO_PAGE_SIZE = 20
+LINUXDO_PAGE_SLEEP = 0.35
+LINUXDO_FETCH_TIMEOUT = 30
+LINUXDO_JINA_FALLBACK = 1
 _APPINN_TID = re.compile(r"/t/(?:topic/)?(\d+)")
 _APPINN_HINT = re.compile(r"#post_(\d+)")
 _APPINN_MARK = re.compile(r"<!--appinn:cnt=(\d+)-->")
@@ -920,6 +932,9 @@ def main():
         if name == "appinn_forum":
             if globals().get("appinn_enrich"):
                 appinn_enrich(kept)
+        if name == "linuxdo_latest":
+            if globals().get("linuxdo_enrich"):
+                linuxdo_enrich(kept)
 
         times = [parse_time(i.get("pubDate")) for i in kept]
         times = [t for t in times if t]
