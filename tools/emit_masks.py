@@ -45,6 +45,23 @@ def from_registry(root):
     return n
 
 
+def from_sites(root):
+    path = os.path.join(root, "sources", "sites.json")
+    if not os.path.exists(path):
+        return 0
+    try:
+        with open(path, encoding="utf-8") as fp:
+            data = json.load(fp)
+    except Exception as exc:
+        print("::warning::sites.json 读取失败：%s" % exc)
+        return 0
+    for _name, cfg in data.items():
+        if isinstance(cfg, dict):
+            for key in ("title", "url", "base"):
+                emit(cfg.get(key))
+    return len(data)
+
+
 def from_db(root):
     path = os.path.join(root, "data", "kindleear.db")
     if not os.path.exists(path):
@@ -64,9 +81,10 @@ def from_db(root):
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
     a = from_registry(root)
+    c = from_sites(root)
     b = from_db(root)
     # 只报数量，绝不报内容
-    print("已登记脱敏词：归档源 %d 个、订阅源 %d 行" % (a, b))
+    print("已登记脱敏词：RSS 归档源 %d 个、站点源 %d 个、订阅源 %d 行" % (a, c, b))
 
 
 if __name__ == "__main__":

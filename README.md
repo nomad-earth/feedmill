@@ -57,7 +57,12 @@ See `examples/pipeline-example.yml` for a GitHub Actions shape.
 
 - These are the scripts a private daily pipeline actually runs; the code is
   published as-is, with the fixture standing in for a real digest.
-- No feed list, no archive, no mailbox address, no token is included — by design.
+- The code here is the same code a private daily deployment runs. Subscription lists,
+  the feed archive, mailbox address and tokens are injected at runtime from a private
+  data directory; none of them live in this repository.
+- Site-specific parsers and the "no RSS, parse the list page" source table are loaded
+  from `sources/plugins.py` / `sources/sites.json` at runtime. A bare checkout therefore
+  runs the generic RSS/Atom path only, and the bundled example uses synthetic fixtures.
 - The KindleEar patches target upstream code at runtime; upstream
   [KindleEar](https://github.com/cdhigh/KindleEar) is MIT licensed and is **not**
   vendored here.

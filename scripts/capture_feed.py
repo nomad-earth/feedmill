@@ -4,7 +4,7 @@
 feed-capture: 解决「源站 feed 只保留最近 N 条」的通用做法
 ====================================================
 原理：高频轮询 + 本地归档（与 FreshRSS / miniflux / Inoreader 等阅读器的做法一致）。
-站点的 feed 通常只挂最近 60 条（IT之家 的 60 条仅覆盖约 3 小时），
+站点的 feed 通常只挂最近 60 条（高频源里这 60 条往往只覆盖约 3 小时），
 单次抓取永远只能拿到这 3 小时。但同一秒过去之后，这 60 条就会被新文章挤掉。
 
 本脚本每 2 小时跑一次，把每次看到的条目按 link 去重后合并进本地归档 XML。
@@ -33,328 +33,40 @@ from datetime import datetime, timedelta, timezone
 # ---- 配置 ----
 # 收录标准：一次抓取覆盖不到 22 小时的源（用 scripts/probe_feeds.py 体检得出）
 # cap = 单个源每天最多保留多少条，防止高流量源把 epub 撑爆
-# ---- 源清单：外置（私有数据，不进公开仓）----
-# 真实清单在 sources/registry.json；未提供时为空，仅能跑示例源。
-# 可用 KE_SOURCES_JSON 指定其它路径（生产环境用 secrets 注入）。
-import os as _os
-import json as _json
-
-SOURCES = {}
-_CFG = _os.environ.get("KE_SOURCES_JSON") or _os.path.join(
-    _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "sources", "registry.json")
-try:
-    with open(_CFG, encoding="utf-8") as _f:
-        _loaded = _json.load(_f)
-    if isinstance(_loaded, dict):
-        SOURCES = _loaded
-except Exception as _e:      # 缺失即空清单，不阻断导入
-    print("[capture_feed] 源清单未加载：%s (%s)" % (_CFG, _e))
+SOURCES = {}      # 真实清单在私有数据仓的 sources/registry.json，见 _load_private_layers()
 
 KEEP_HOURS = 48        # 归档保留时长（比 24 小时窗口多留 24 小时，
                        # 防止某次采样失败时把当天内容提前剪掉）
 
-# ---- 无 RSS 的站点：直接从列表页抓成 feed ----
-# RSSHub 没有这些栏目的路由，公共实例对我们又 403，所以自己解析列表页。
-SITE_SOURCES = {
-    # 政策类站点普遍没有 RSS（实测 gov.cn/nhsa/mohrss/12333 全无），这里直接抓栏目列表页，
-    # 按社保/医保/户籍等关键词筛标题，只把命中的条目做成 feed。
-    "shaanxi_zcjd": {
-        "url": "https://rst.shaanxi.gov.cn/zcfg/zcjd/",
-        "parser": "policy_shaanxi", "cn_fetch": True,
-        "cap": 120,
-        "keep_hours": 1440,         # 60 天：政策解读一周才一两篇
-        "title": "陕西人社 · 政策解读（社保/医保/劳动）",
-    },
-    # 其余政策站：结构各不相同，但都能用 policy_list 通用解析（抓链接 + 就近日期 + 关键词）。
-    # cn_fetch 表示走「直连 → jina → allorigins」三通道，专门对付 Actions 海外出口被墙。
-    "bj_rsj_zcjd": {
-        "url": "https://rsj.beijing.gov.cn/xxgk/2024zcjd/",
-        "parser": "policy_list", "cn_fetch": True, "cap": 200, "keep_hours": 1440,
-        "title": "北京人社 · 政策解读", "author": "北京市人社局",
-        "base": "https://rsj.beijing.gov.cn/xxgk/2024zcjd/",
-    },
-    "zj_rlsbt_zc": {
-        "url": "http://rlsbt.zj.gov.cn/col/col1389535/index.html",
-        "parser": "policy_list", "cn_fetch": True, "cap": 200, "keep_hours": 2160,
-        "title": "浙江人社 · 最新政策", "author": "浙江省人社厅",
-        "base": "http://rlsbt.zj.gov.cn/",
-    },
-    "nhsa_zcjd": {
-        "url": "https://www.nhsa.gov.cn/col/col105/index.html",
-        "parser": "policy_list", "cn_fetch": True, "cap": 300, "keep_hours": 4320,
-        "title": "国家医保局 · 政策解读", "author": "国家医保局",
-        "base": "https://www.nhsa.gov.cn/",
-    },
-    "xa_ybj_zcfg": {
-        "url": "http://ybj.xa.gov.cn/zcfg/zcfg/1.html",
-        "parser": "policy_list", "cn_fetch": True, "cap": 200, "keep_hours": 1440,
-        "title": "西安医保 · 政策法规", "author": "西安市医保局",
-        "base": "http://ybj.xa.gov.cn/zcfg/zcfg/",
-    },
-    # 第三批（54 个政务域名体检后能解析出条目的其余站点，2026-12-09 实测）
-    "nhsa_zcfg": {
-        "url": "https://www.nhsa.gov.cn/col/col104/index.html",
-        "parser": "policy_list", "cn_fetch": True, "cap": 400, "keep_hours": 4320,
-        "title": "国家医保局 · 政策法规", "author": "国家医保局",
-        "base": "https://www.nhsa.gov.cn/col/col104/index.html",
-    },
-    "hsa_gd_tzgg": {
-        "url": "https://hsa.gd.gov.cn/zwdt/snkb/",
-        "parser": "policy_list", "cn_fetch": True, "cap": 300, "keep_hours": 1440,
-        "title": "广东医保 · 通知公告", "author": "广东省医保局",
-        "base": "https://hsa.gd.gov.cn/zwdt/snkb/",
-    },
-    "hsa_sz_tzgg": {   # 该站 https 在 Actions 出口报 BAD_ECPOINT，只能走 http
-        "url": "http://hsa.sz.gov.cn/xwzx/tzgg/index.html",
-        "parser": "policy_list", "cn_fetch": True, "cap": 300, "keep_hours": 1440,
-        "title": "深圳医保 · 通知公告", "author": "深圳市医保局",
-        "base": "http://hsa.sz.gov.cn/xwzx/tzgg/index.html",
-    },
-    "rst_gxzf_zczs": {
-        "url": "http://rst.gxzf.gov.cn/xwdt/zczs/",
-        "parser": "policy_list", "cn_fetch": True, "cap": 200, "keep_hours": 2160,
-        "title": "广西人社 · 政策知识问答", "author": "广西人社厅",
-        "base": "http://rst.gxzf.gov.cn/xwdt/zczs/",
-    },
-    "rsj_gz_tzgg": {
-        "url": "https://rsj.gz.gov.cn/zwdt/tzgg",
-        "parser": "policy_list", "cn_fetch": True, "cap": 200, "keep_hours": 2160,
-        "title": "广州人社 · 通知公告", "author": "广州市人社局",
-        "base": "https://rsj.gz.gov.cn/zwdt/tzgg",
-    },
-    "xa_gov_zcjd": {
-        "url": "https://www.xa.gov.cn/gk/zcfg/zcjd/1.html",
-        "parser": "policy_list", "cn_fetch": True, "cap": 200, "keep_hours": 2160,
-        "title": "西安市 · 政策解读", "author": "西安市人民政府",
-        "base": "https://www.xa.gov.cn/gk/zcfg/zcjd/1.html",
-    },
-    "sh_rsj_zcjd": {
-        "url": "https://rsj.sh.gov.cn/tzcjd_17351/index.html",
-        "parser": "policy_list", "cn_fetch": True, "cap": 200, "keep_hours": 4320,
-        "title": "上海人社 · 政策解读", "author": "上海市人社局",
-        "base": "https://rsj.sh.gov.cn/tzcjd_17351/index.html",
-    },
-    # paulgraham.com 没有官方 RSS：站上自己声明的那个 aaronsw 抓取源停在 2023 年，
-    # 新文章根本进不来。这里直接解析文章索引页，自己定 pubDate。
-    "paulgraham": {
-        "url": "https://www.paulgraham.com/articles.html",
-        "parser": "paulgraham",
-        "cap": 60,
-        "title": "Paul Graham 随笔",
-    },
-    "xinquji": {
-        "url": "https://xinquji.com/rss",
-        "parser": "xinquji",
-        "cap": 5000,
-        "title": "新趣集",
-    },
-    "opc": {
-        "url": "https://www.opc.community/feed.zh.xml",
-        "parser": "opc",
-        "cap": 5000,
-        "title": "OPC 同行社 · 每日 AI 摘要",
-    },
-    # 中国气象局「重要天气」：无 RSS，静态栏目页，一条一天一两篇，但都是寒潮/暴雨/台风级预警。
-    "cma_zhongyao": {
-        "url": "https://www.cma.gov.cn/2011xwzx/2011xqxxw/2011xzytq/index.html",
-        "parser": "cma_zhongyao", "cn_fetch": True,
-        "cap": 200,
-        "keep_hours": 1440,        # 60 天：气象稿稀疏，别被 48h 窗口剪掉
-        "title": "中国气象局 · 重要天气",
-        "base": "https://www.cma.gov.cn/2011xwzx/2011xqxxw/2011xzytq/",
-    },
-    "sznews": {
-        "url": "https://news.sznews.com/node_31180.htm",
-        "parser": "sznews",
-        "cap": 5000,
-        "title": "深圳新闻",
-    },
-}
+# ---- 无 RSS 的站点：解析器与清单都在私有插件里（见文件末尾 _load_private_layers）----
 
-
-def parse_sznews(html):
-    """深圳新闻网「深圳新闻」栏目列表页 → 条目列表。
-
-    页面结构：div.newslist-item > a[href=...content_数字.html]
-                > div.newslist-item-title（标题）
-                > div.newslist-item-publishTime（2026-11-27 07:59）
-    """
-    out = []
-    for blk in re.findall(r'<div class="newslist-item[^"]*">(.*?)</a>\s*</div>', html, re.S):
-        h = re.search(r'href="([^"]*content_\d+\.html?)"', blk)
-        t = re.search(r'<div class="newslist-item-title">(.*?)</div>', blk, re.S)
-        p = re.search(r'newslist-item-publishTime">\s*([\d\-: ]{10,20})', blk)
-        if not (h and t):
-            continue
-        title = re.sub(r'<[^>]+>', '', t.group(1)).strip()
-        if not title:
-            continue
-        dt = None
-        if p:
-            try:
-                dt = datetime.strptime(p.group(1).strip(), "%Y-%m-%d %H:%M").replace(
-                    tzinfo=timezone(timedelta(hours=8)))
-            except ValueError:
-                dt = None
-        if dt is None:
-            # 兜底：从链接路径取日期，兼容 /202611/27/ 与 /2026-12/02/ 两种写法
-            m = re.search(r'/20(\d{2})-?(\d{2})/(\d{2})/', h.group(1))
-            if m:
-                dt = datetime(2000 + int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                              tzinfo=timezone(timedelta(hours=8)))
-        out.append({
-            "title": title,
-            "link": h.group(1),
-            "description": title,
-            "pubDate": email.utils.format_datetime(dt) if dt else "",
-            "guid": "",
-            "author": "",
-        })
-    return out
+# ---- 站点专用源与解析器：私有插件（公开仓不含，运行时由 KE_SITES_JSON / KE_PLUGINS 注入）----
+SITE_SOURCES = {}
+JIEMIAN_NAV = set()
+PG_SKIP = set()
+PAGE_PARSERS = {}
+LOCAL_ONLY = set()
 
 
 SZNEWS_BODY_MAX = 200     # 单次最多补几篇正文（一轮抓不完就下一轮继续补）
 SZNEWS_BODY_MIN = 120     # 正文少于这个汉字数视为没抓到，保留标题兜底
 
 
-def sznews_body(url, timeout=20):
-    """深圳新闻网文章页 → 正文 HTML 段落。
-
-    结构：div.article-txt > div.article-content > <html><body><p>…</p>…
-    后面紧跟 <!--enpproperty …--> 元数据块，要截断。
-    """
-    from html import unescape
-    h = http_get(url, timeout=timeout)
-    i = h.find('article-content')
-    if i < 0:
-        return ""
-    seg = h[i:]
-    j = seg.find('enpproperty')
-    if j > 0:
-        seg = seg[:j]
-    ps = re.findall(r'<p[^>]*>(.*?)</p>', seg, re.S)
-    out = []
-    for p in ps:
-        t = unescape(re.sub(r'<[^>]+>', '', p))
-        t = re.sub(r'\s+', ' ', t).strip()
-        if t:
-            out.append('<p>%s</p>' % t)
-    return "\n".join(out)
 
 
 JIEMIAN_BODY_MAX = 80      # 单次最多补几篇正文，防止一轮跑太久
 JIEMIAN_BODY_MIN = 80      # 正文少于这个汉字数视为没抓到，保留标题兜底
-JIEMIAN_NAV = {"评论", "看评论", "分享至", "微信公众号", "赞", "收藏", "转载", "纠错"}
-
-
-def jiemian_body(url, timeout=20):
-    """界面新闻文章页 → 正文 HTML 段落。
-
-    结构：div.article-content > <p>…</p>…，正文结束后是评论/分享导航块。
-    calibre 的 readability 算法在该页面上提取失败（实测每篇都回退 raw html 后被丢弃），
-    所以在这里直接把段落抓出来写进归档，投递端用归档内容即可。
-    """
-    from html import unescape
-    h = http_get(url, timeout=timeout)
-    i = h.find('article-content')
-    if i < 0:
-        return ""
-    seg = h[i:]
-    for marker in ('article-navbar', 'opt-comment__box', 'article-share',
-                   '<footer', '相关推荐', 'article-related'):
-        j = seg.find(marker)
-        if j > 0:
-            seg = seg[:j]
-    ps = re.findall(r'<p[^>]*>(.*?)</p>', seg, re.S)
-    out = []
-    for p in ps:
-        t = unescape(re.sub(r'<[^>]+>', '', p))
-        t = re.sub(r'\s+', ' ', t).strip()
-        if len(t) < 5 or t in JIEMIAN_NAV:
-            continue
-        out.append('<p>%s</p>' % t)
-    return "\n".join(out)
-
-
-def parse_opc(xml_text):
-    """OPC 同行社「每日 AI 摘要」→ 条目列表。
-
-    这个源的 feed 里 30 条共用一个 <link>（都是 /china/news 列表页），
-    而 KindleEar 按 URL 去重，直接用会导致每天只剩 1 条。
-    所以这里把 link 改写成每一项唯一的地址（优先喂原站 bestblogs 原文链接，
-    取不到就用 guid 的片段），正文沿用 feed 自带的 content:encoded。
-    """
-    out = []
-    for blk in re.findall(r"<item[ >](.*?)</item>", xml_text, re.S):
-        t = re.search(r"<title>(.*?)</title>", blk, re.S)
-        g = re.search(r"<guid[^>]*>(.*?)</guid>", blk, re.S)
-        body = re.search(r"<content:encoded><!\[CDATA\[(.*?)\]\]></content:encoded>", blk, re.S)
-        desc = re.search(r"<description>(.*?)</description>", blk, re.S)
-        p = re.search(r"<pubDate>(.*?)</pubDate>", blk, re.S)
-        if not t:
-            continue
-        title = re.sub(r"<[^>]+>", "", t.group(1)).strip()
-        html_body = body.group(1) if body else (desc.group(1) if desc else "")
-        # 优先取正文里的「查看原文」真实链接，作为唯一标识
-        link = ""
-        m = re.search(r'href="(https?://[^"]+)"', html_body)
-        if m:
-            link = m.group(1).replace("&amp;", "&")
-        if not link:
-            frag = (g.group(1).split("#", 1)[-1] if g and "#" in g.group(1) else "")
-            link = "https://www.opc.community/china/news#" + (frag or title)
-        out.append({
-            "title": title,
-            "link": link,
-            "description": html_body,
-            "pubDate": p.group(1).strip() if p else "",
-            "guid": g.group(1) if g else "",
-            "author": "",
-        })
-    return out
 
 
 
-PG_SKIP = {"rss.html", "index.html", "articles.html", "books.html", "bn.html"}
 
 
-def _pg_state_path():
-    repo = REPO_ROOT
-    return os.path.join(repo, "data", "paulgraham_dates.json")
 
 
-def parse_paulgraham(page):
-    """把文章列表页变成条目；每篇的 pubDate 用「首次发现时间」固定下来。
 
-    这样同一篇随笔不会因为每次重抓就把日期刷成今天，也不会被 48h 归档窗过滤掉。
-    首轮按名次给日期：第 1 篇=今天，第 2 篇=昨天，其余按天往前推（会落在归档窗之外，
-    等于只投最新两篇，其余等以后再要）。
-    """
-    essays = re.findall(r'<a href="([^"]+\.html)">([^<]+)</a>', page)
-    items = [(h, t.strip()) for h, t in essays if h not in PG_SKIP and t.strip()]
-    path = _pg_state_path()
-    state = {}
-    if os.path.exists(path):
-        try:
-            state = json.load(open(path, encoding="utf-8"))
-        except Exception:
-            state = {}
-    now = datetime.now().astimezone()
-    out, changed = [], False
-    for i, (href, title) in enumerate(items):
-        link = "https://www.paulgraham.com/" + href
-        d = state.get(link)
-        if not d:
-            dt = now - timedelta(days=i)
-            d = email.utils.format_datetime(dt)
-            state[link] = d
-            changed = True
-        out.append({"title": title, "link": link, "guid": link,
-                    "description": "", "pubDate": d, "author": "Paul Graham"})
-    if changed:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        json.dump(state, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
-    return out
+
+
+
 
 
 POLICY_KW = ("社保", "社会保险", "医保", "医疗保险", "养老", "医疗", "户籍", "落户",
@@ -367,19 +79,6 @@ _POLICY_ITEM = re.compile(
     r'<div class="time[^"]*">\s*(20\d\d-\d\d-\d\d)\s*</div>', re.S)
 
 
-def parse_policy_shaanxi(page):
-    """陕西人社「政策解读」列表页 → 只保留命中关键词的条目。"""
-    out = []
-    for href, title, date in _POLICY_ITEM.findall(page):
-        title = re.sub(r"<[^>]+>", " ", title)
-        title = re.sub(r"\s+", " ", title).strip()
-        if not title or not any(k in title for k in POLICY_KW):
-            continue
-        link = href if href.startswith("http") else urljoin("https://rst.shaanxi.gov.cn/zcfg/zcjd/", href)
-        dt = datetime.strptime(date, "%Y-%m-%d").replace(hour=8, tzinfo=timezone.utc)
-        out.append({"title": title, "link": link, "guid": link, "description": "",
-                    "pubDate": email.utils.format_datetime(dt), "author": "陕西省人社厅"})
-    return out
 
 
 NAV_JUNK = ("登录注册", "全部工具", "举报该产品", "还没有人点赞", "发布者", "发布日期",
@@ -390,71 +89,8 @@ def strip_tags(h):
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", h or "")).strip()
 
 
-def fetch_xinquji_body(link):
-    """新趣集的产品页正文极短（往往只有一两段产品简介），RSS 里只给 50 字导语。
-    这里把页面上的正文段抓出来，补进归档。"""
-    try:
-        html_text = http_get(link)
-    except Exception:
-        return ""
-    chunks = []
-    for m in re.finditer(r"<p[^>]*>(.*?)</p>", html_text, re.S):
-        t = strip_tags(m.group(1))
-        if len(t) < 40:
-            continue
-        if any(k in t for k in NAV_JUNK) and "关于产品" not in t:
-            continue
-        # 页面把导航和正文并成了一段，正文从「关于产品」开始
-        for marker in ("关于产品", "产品简介"):
-            if marker in t:
-                t = t.split(marker, 1)[1].strip()
-                break
-        else:
-            if "尚未到上架时间" in t:
-                t = t.split("尚未到上架时间", 1)[1]
-                t = re.sub(r"^[^。！？]{0,60}?出现在首页榜单。", "", t).strip()
-        # 掐掉尾部混进来的导航
-        for tail in ("举报该产品", "发布者", "发布日期", "点赞用户", "分类", "标签"):
-            if tail in t:
-                t = t.split(tail, 1)[0].strip()
-        if len(t) >= 25 and not any(k in t for k in NAV_JUNK):
-            chunks.append(t)
-            if sum(len(c) for c in chunks) > 1200:
-                break
-            if "关于产品" in m.group(1) or "产品简介" in m.group(1):
-                break          # 正文段之后是「相关产品」推荐卡片，属于噪音，截断
-    uniq = []
-    for c in chunks:
-        if c not in uniq:
-            uniq.append(c)
-    return "".join("<p>%s</p>" % c for c in uniq)
 
 
-def parse_xinquji(xml_text):
-    items = parse_items(xml_text, default_title="新趣集")
-    path = os.path.join(OUT_DIR, "xinquji.xml")
-    old = {}
-    if os.path.exists(path):
-        try:
-            for it in load_archive(path):
-                if it.get("link"):
-                    old[it["link"]] = it.get("description") or ""
-        except Exception:
-            pass
-    out = []
-    for it in items:
-        link = (it.get("link") or "").split("?")[0]
-        if not link:
-            continue
-        body = old.get(link) or ""
-        if len(strip_tags(body)) < 120:          # 旧档没有正文才去抓页面，省请求
-            body = fetch_xinquji_body(link) or body
-        blurb = strip_tags(it.get("description"))
-        desc = body if len(strip_tags(body)) >= 120 else ("<p>%s</p>" % blurb if blurb else body)
-        out.append({"title": it["title"], "link": link, "description": desc,
-                    "pubDate": it.get("pubDate", ""), "guid": it.get("guid", ""),
-                    "author": ""})
-    return out
 
 
 POLICY_EXCLUDE = ("公示名单", "拟聘", "招聘", "招录", "笔试", "面试", "成绩",
@@ -465,116 +101,14 @@ _POLICY_A = re.compile(r'<a[^>]+href="([^"#]+)"[^>]*>(.*?)</a>', re.S)
 _POLICY_DATE = re.compile(r'(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})')
 
 
-def parse_policy_list(page, cfg=None):
-    """通用政策列表解析：<a href>标题</a> 附近（后 260 字或前 160 字）能配到日期就算一条。
-
-    政务站列表页样式五花八门（有的标题带 <span>、有的日期在 li 尾部、有的用「2026年12月9日」），
-    所以不写死某一种结构：抓所有链接 → 就近找日期 → 长度门槛 → 关键词命中 → 排除公示/招聘类噪音。
-    """
-    cfg = cfg or {}
-    kw = cfg.get("kw") or POLICY_KW
-    excl = tuple(cfg.get("exclude") or POLICY_EXCLUDE)
-    base = cfg.get("base") or cfg.get("url") or ""
-    out, seen = [], set()
-    for m in _POLICY_A.finditer(page):
-        href = m.group(1)
-        if href.lower().startswith(("javascript:", "#", "mailto:")):
-            continue
-        title = strip_tags(m.group(2))
-        title = re.sub(r"\s+", " ", title).strip()
-        if len(title) < 8:
-            continue
-        if any(k in title for k in excl):
-            continue
-        if not any(k in title for k in kw):
-            continue
-        tail = page[m.end():m.end() + 260]
-        dm = _POLICY_DATE.search(tail) or _POLICY_DATE.search(page[max(0, m.start() - 160):m.start()])
-        if not dm:
-            continue
-        try:
-            y, mo, d = int(dm.group(1)), int(dm.group(2)), int(dm.group(3))
-            dt = datetime(y, mo, d).replace(hour=8, tzinfo=timezone.utc)
-        except ValueError:
-            continue
-        link = urljoin(base, href)
-        if link in seen:
-            continue
-        seen.add(link)
-        out.append({"title": title, "link": link, "guid": link, "description": "",
-                    "pubDate": email.utils.format_datetime(dt),
-                    "author": cfg.get("author", "")})
-    return out
 
 
 
-def parse_cma_zhongyao(body, cfg=None):
-    """中国气象局「重要天气」栏目列表页 → 条目列表。
-
-    列表页是纯静态 HTML（首页 20 条，index_1..index_4 翻页），条目结构：
-        <div class="con_list_news_zt">
-            <a href="./202612/t20261211_8187383.html" target=_blank>标题</a>
-            <span class="hidden-xs hidden-sm">2026-12-11</span>
-        </div>
-    站上没有 RSS（/rss.xml 一律 302 回首页），所以只从列表页取标题+链接+日期，
-    正文交给 cma_body() 逐篇补。
-    """
-    base = (cfg or {}).get("base") or "https://www.cma.gov.cn/2011xwzx/2011xqxxw/2011xzytq/"
-    out = []
-    for m in re.finditer(r'<div class="con_list_news_zt">\s*<a href="([^"]+)"[^>]*>(.*?)</a>(.*?)</div>',
-                         body, re.S):
-        href, title, tail = m.group(1), m.group(2), m.group(3)
-        title = re.sub(r'\s+', ' ', strip_tags(title)).strip()
-        if not title or not re.search(r't\d{8}_\d+\.html', href):
-            continue
-        dm = re.search(r'(\d{4}-\d{2}-\d{2})', tail)
-        pub = None
-        if dm:
-            try:
-                # 栏目只给日期、不给时刻。若按 00:00 入档，一篇上午发的稿
-                # 到次日早班车（06:0x 建书、窗口 24h）已 30 小时，会被整源滤掉。
-                # 气象局实际在上午发稿，统一按当天 10:00 入档，次日早班车仍在窗口内。
-                pub = email.utils.format_datetime(
-                    datetime.strptime(dm.group(1), "%Y-%m-%d").replace(
-                        hour=10, tzinfo=timezone(timedelta(hours=8))))
-            except ValueError:
-                pub = None
-        out.append({"title": title, "link": urljoin(base, href), "pubDate": pub})
-    return out
 
 
-def cma_body(link):
-    """正文页 → 干净的 HTML 片段（段落 + 图片），图片地址改成绝对路径。"""
-    page = http_get_cn(link)
-    i = page.find('id="con_content"')
-    if i < 0:
-        return ""
-    j = page.find('class="con_', i + 20)      # 正文之后紧接着是 con_ 系列区块
-    seg = page[i:j if j > 0 else i + 30000]
-    seg = re.sub(r'<(script|style)[^>]*>.*?</\1>', '', seg, flags=re.S)
-    seg = re.sub(r'\s(?:class|style|data-[a-z-]+|needdownload|picname|oldsrc|title|width|height)="[^"]*"',
-                 '', seg, flags=re.I)
-    seg = re.sub(r'src="([^"]+)"', lambda m: 'src="%s"' % urljoin(link, m.group(1)), seg)
-    paras = re.findall(r'<p[^>]*>.*?</p>', seg, re.S)
-    if not paras:
-        return ""
-    txt = "".join(paras)
-    txt = re.sub(r'<p[^>]*>\s*</p>', '', txt)
-    return txt.strip()
-
-PAGE_PARSERS = {"sznews": parse_sznews, "opc": parse_opc, "xinquji": parse_xinquji,
-                "cma_zhongyao": parse_cma_zhongyao,
-                "paulgraham": parse_paulgraham, "policy_shaanxi": parse_policy_shaanxi,
-                "policy_list": parse_policy_list}
 
 
-def run_parser(fn, body, cfg):
-    """老解析器只收 body；新的通用/配置型解析器还要知道 base、关键词，用参数个数区分。"""
-    try:
-        n = len(inspect.signature(fn).parameters)
-    except (TypeError, ValueError):
-        n = 1
-    return fn(body, cfg) if n >= 2 else fn(body)
+
 
 # 数据目录根：默认取脚本所在仓库，运行时可用 KE_REPO_ROOT 指向私有数据副本
 REPO_ROOT = os.environ.get("KE_REPO_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -585,7 +119,6 @@ OUT_DIR = os.environ.get("KE_FEED_DIR") or os.path.join(REPO_ROOT, "feeds")
 # 只能在本机住宅 IP 抓的源：云端（Actions）出口被封，抓了也是空档。
 # 这些源的归档由本机脚本维护（sznews → local_sznews_capture.sh，
 # Substack → local_substack_capture.sh），--all-active 必须绕开它们。
-LOCAL_ONLY = {"sznews"}
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
@@ -599,8 +132,8 @@ def http_get(url, timeout=30):
     return _http_get(url, timeout)
 
 # ---- 中国政府站取页：直连 + 两个境外中转兜底 ----
-# Actions 出口是海外 IP，rst.shaanxi.gov.cn / rsj.beijing.gov.cn 这类政务站会直接封掉
-# （深圳新闻网就是这样，只能在 --skip 里摘出去）。所以政务源单独走这条腿：
+# Actions 出口是海外 IP，部分政务站会直接封掉
+# （有的源就是这样，只能在 --skip 里摘出去）。所以这类源单独走这条腿：
 # 先按中文浏览器头直连，不通再依次换 r.jina.ai（可要求返回原始 HTML）和 allorigins。
 # 三家拿回来的都是原始列表页，解析器不用改。
 CN_HEADERS = {
@@ -653,7 +186,7 @@ _ORIG_GAI = [None]
 
 def _force_ipv4(on=True):
     """Actions 出口没有 IPv6，而这些政务站几乎都有 AAAA 记录。
-    不掐掉 IPv6，urllib 会先撞上 [Errno 101] Network is unreachable——陕西人社那次就是这么挂的。"""
+    不掐掉 IPv6，urllib 会先撞上 [Errno 101] Network is unreachable——有一次就是这么挂的。"""
     if on and not _IPV4_ON[0]:
         _ORIG_GAI[0] = socket.getaddrinfo
         def gai(host, port, family=0, type=0, proto=0, flags=0):
@@ -942,286 +475,34 @@ _APPINN_META = re.compile(r'<div class="meta">[\s\S]{0,600}?</div>', re.I)
 _APPINN_A = re.compile(r'<a\s[^>]*?href="([^"]*)"[^>]*>([\s\S]*?)</a>', re.I)
 
 
-def appinn_unlink(m):
-    """<a> 全部转纯文本：href 只留裸链。
-
-    calibre 在 build 阶段会去解析每个锚点，相对链接（Discourse 的 /u/xxx 提及）
-    拼不出绝对地址会直接抛错；站外绝对链接则是之前「整本书退化成 PDF」的嫌疑根因。
-    所以正文里一个 <a> 都不留，URL 以裸文本跟在后面（与 V2EX 同一处理）。
-    """
-    href = html.unescape(m.group(1) or "").strip()
-    text = html.unescape(re.sub(r"<[^>]+>", "", m.group(2) or "")).strip()
-    if not href.startswith("http"):
-        return text
-    if not text or text == href or text.lower().startswith("http"):
-        return text or href
-    return "%s %s" % (text, href)
 
 
-def appinn_topic_id(u):
-    m = _APPINN_TID.search(u or "")
-    return m.group(1) if m else None
 
 
-def appinn_post_hint(u):
-    m = _APPINN_HINT.search(u or "")
-    return int(m.group(1)) if m else 0
 
 
-def appinn_merge(items):
-    """把 posts.rss 里「一帖一楼一条 item」合并成「一帖一条」。
-
-    正文留最长的那条（通常是 1 楼，内容最全），时间留最早的（= 发帖时间），
-    否则每来一个新回复，这条就跳到简报最上面。
-    """
-    out, seen = [], {}
-    for it in items:
-        tid = appinn_topic_id(it.get("link"))
-        if not tid:
-            out.append(it)
-            continue
-        it["appinn_id"] = tid
-        _h = appinn_post_hint(it.get("link"))
-        it["link"] = it["guid"] = "https://meta.appinn.net/t/%s" % tid
-        m = _APPINN_MARK.search(it.get("description") or "")
-        it["appinn_cnt"] = int(m.group(1)) if m else -1
-        it["appinn_hint"] = max(_h, it["appinn_cnt"])
-        if tid in seen:
-            i0 = seen[tid]
-            prev = out[i0]
-            prev["appinn_hint"] = max(prev["appinn_hint"], it["appinn_hint"])
-            prev["appinn_cnt"] = max(prev["appinn_cnt"], it["appinn_cnt"])
-            longer = it if len(it.get("description") or "") > len(prev.get("description") or "") else prev
-            ts = [t for t in (parse_time(prev.get("pubDate")), parse_time(it.get("pubDate"))) if t]
-            if ts:
-                longer["pubDate"] = email.utils.format_datetime(min(ts))
-            out[i0] = longer
-            continue
-        seen[tid] = len(out)
-        out.append(it)
-    return out
 
 
-def appinn_fetch(tid, timeout=20):
-    url = "https://meta.appinn.net/t/%s.json" % tid
-    req = urllib.request.Request(url, headers={"User-Agent": UA,
-                                               "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-    d = json.loads(raw.decode("utf-8", errors="ignore"))
-    return d if isinstance(d, dict) else {}
 
 
-def appinn_clean(cooked, limit=None):
-    """Discourse cooked HTML → 纯文本（回帖楼层用，摘掉引用块与图片）。"""
-    h = _APPINN_LIGHTBOX.sub(" ［图］ ", cooked or "")
-    h = _APPINN_META.sub(" ", h)
-    h = _APPINN_A.sub(appinn_unlink, h)
-    h = _APPINN_IMG.sub(" ［图］ ", h)
-    h = _APPINN_QUOTE.sub(" ", h)
-    t = html.unescape(re.sub(r"<[^>]+>", " ", h))
-    t = _APPINN_CALLOUT.sub("", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    return t[:limit] if limit else t
 
 
-def appinn_body(cooked):
-    """首帖正文：保留段落结构，只剥图片与 callout 标记（图在 Kindle 上没意义）。"""
-    if not cooked:
-        return ""
-    h = _APPINN_LIGHTBOX.sub("<p>［图］</p>", cooked)
-    h = _APPINN_META.sub("", h)
-    h = _APPINN_A.sub(appinn_unlink, h)
-    h = _APPINN_QUOTE.sub("", h)
-    h = _APPINN_IMG.sub("［图］", h)
-    h = _APPINN_CALLOUT.sub("", h)
-    # 只还原这两个实体：>&quot; 不会引出标签，而 &lt;/&amp; 留在 CDATA 里是安全的
-    h = h.replace("&gt;", ">").replace("&quot;", '"')
-    return re.sub(r"\n{3,}", "\n\n", h).strip()
 
 
-def appinn_block(tid, posts, total):
-    """渲染回帖块。纯文本 + 裸 URL，不带任何 <a>（避免整本退化成 PDF 的老问题）。"""
-    lis, shown = [], 0
-    for p in posts:
-        if int(p.get("post_number") or 0) == 1:
-            continue
-        if shown >= APPINN_REPLY_SHOW:
-            break
-        txt = appinn_clean(p.get("cooked"), APPINN_REPLY_CHARS)
-        if len(txt) < 8 or _APPINN_NOISE.match(txt):
-            continue
-        who = p.get("username") or "匿名"
-        lis.append("<li><b>%s</b>：%s</li>"
-                   % (html.escape(who), html.escape(txt, quote=False)))
-        shown += 1
-    if not lis:
-        return "", shown
-    if total > shown:
-        tail = ("<p>显示 %d 条中的 %d 条 · 完整讨论 https://meta.appinn.net/t/%s</p>"
-                % (total, shown, tid))
-    else:
-        tail = "<p>完整讨论 https://meta.appinn.net/t/%s</p>" % tid
-    blk = ('<!--appinn-start--><hr/><p><b>回帖 %d 条</b></p><ol>%s</ol>%s'
-           '<!--appinn-end-->' % (total, "".join(lis), tail))
-    return blk, shown
 
 
-def appinn_enrich(kept):
-    """给留在归档里的主题补首帖正文与回帖块。幂等：靠 <!--appinn:cnt=N-->
-    判断上次抓到的楼层号是否已覆盖当前最新楼层，没新回复就不重复请求。"""
-    cand = []
-    for it in kept:
-        tid = it.get("appinn_id") or appinn_topic_id(it.get("link"))
-        if not tid:
-            continue
-        it["appinn_id"] = tid
-        m = _APPINN_MARK.search(it.get("description") or "")
-        cnt = int(m.group(1)) if m else -1
-        hint = max(it.get("appinn_hint") or 0, cnt)
-        if cnt >= 0 and hint <= cnt:
-            continue
-        cand.append((it, tid))
-    cand.sort(key=lambda x: (parse_time(x[0].get("pubDate"))
-                             or datetime(1970, 1, 1, tzinfo=timezone.utc)),
-              reverse=True)
-    tried = ok = 0
-    for it, tid in cand:
-        if tried >= APPINN_REPLY_MAX:
-            print("  ! 达到单轮请求上限 %d，剩余主题下一轮继续补" % APPINN_REPLY_MAX)
-            break
-        tried += 1
-        try:
-            d = appinn_fetch(tid)
-        except Exception as e:
-            code = getattr(e, "code", None)
-            print("  ! 楼层抓取失败 topic=%s: %s" % (tid, e))
-            if code in (403, 429):
-                print("  ! 触发限流/拦截，本轮停止补楼层（已补的保留）")
-                break
-            continue
-        posts = (d.get("post_stream") or {}).get("posts") or []
-        if not posts:
-            continue
-        total = max(int(d.get("posts_count") or len(posts)) - 1, len(posts) - 1)
-        base = _APPINN_MARK.sub("", _APPINN_BLK.sub("", it.get("description") or "")).rstrip()
-        first = appinn_body(posts[0].get("cooked"))
-        if len(re.sub(r"<[^>]+>", "", first)) >= 60:
-            base = first
-        if len(re.sub(r"<[^>]+>", "", base).strip()) < 20:
-            # 纯图帖（正文只有截图）清完会变空，至少留个标题，别在 Kindle 上开天窗
-            base = "<p>%s</p>" % html.escape(it.get("title") or "（无正文）")
-        # 首帖正文太短时会退回 RSS 原始 description（Discourse 的 onebox 卡片），
-        # 那里同样带 <a>，一并清掉，保证整个 feed 一个锚点都不剩
-        base = _APPINN_A.sub(appinn_unlink, base)
-        blk, shown = ("", 0)
-        if total >= APPINN_REPLY_MIN:
-            blk, shown = appinn_block(tid, posts, total)
-        it["description"] = "%s\n%s<!--appinn:cnt=%d-->" % (base, blk, total + 1)
-        ok += 1
-        time.sleep(0.5)
-    print("  · 楼层补抓 %d 个主题，成功 %d 个" % (tried, ok))
-    return ok
 
 
-def v2ex_topic_id(u):
-    m = _V2EX_TID.search(u or "")
-    return m.group(1) if m else None
 
 
-def v2ex_reply_hint(u):
-    m = _V2EX_HINT.search(u or "")
-    return int(m.group(1)) if m else 0
 
 
-def v2ex_fetch_replies(tid, timeout=15):
-    url = "https://www.v2ex.com/api/replies/show.json?topic_id=%s" % tid
-    req = urllib.request.Request(url, headers={"User-Agent": UA,
-                                               "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-    d = json.loads(raw.decode("utf-8", errors="ignore"))
-    return d if isinstance(d, list) else []
 
 
-def v2ex_clean(c):
-    """回复正文转纯文本：V2EX 的 content 是纯文本，但可能带 &amp; 之类的实体。"""
-    t = html.unescape(re.sub(r"<[^>]+>", " ", c or ""))
-    return re.sub(r"\s+", " ", t).strip()[:V2EX_REPLY_CHARS]
 
 
-def v2ex_block(tid, replies, total, title=""):
-    """渲染成一段评论块。只用纯文本 + 裸 URL，不带任何 <a>，
-    避免又把站外锚点塞进 calibre（那是之前整本退化成 PDF 的嫌疑项）。"""
-    lis, shown = [], 0
-    for r in replies:
-        if shown >= V2EX_REPLY_SHOW:
-            break
-        txt = v2ex_clean(r.get("content") or r.get("content_rendered") or "")
-        if len(txt) < 8 or _V2EX_NOISE.match(txt):
-            continue
-        who = (r.get("member") or {}).get("username") or "匿名"
-        lis.append("<li><b>%s</b>：%s</li>"
-                   % (html.escape(who), html.escape(txt, quote=False)))
-        shown += 1
-    if not lis:
-        return "", shown
-    if total > shown:
-        tail = "<p>显示 %d 条中的 %d 条 · 完整讨论 https://www.v2ex.com/t/%s</p>" % (
-            total, shown, tid)
-    else:
-        tail = "<p>完整讨论 https://www.v2ex.com/t/%s</p>" % tid
-    blk = ('<!--v2ex-start--><hr/><p><b>评论 %d 条</b></p><ol>%s</ol>%s'
-           '<!--v2ex-end-->' % (total, "".join(lis), tail))
-    return blk, shown
 
 
-def v2ex_inject(kept):
-    """给本次归档里够门槛的主题补评论。幂等：靠 description 里的 <!--v2ex:cnt=N-->
-    标记判断「上次抓到的回复数够不够」，跨运行也能免掉重复请求。"""
-    cand = []
-    for it in kept:
-        tid = it.get("v2ex_id") or v2ex_topic_id(it.get("link"))
-        if not tid:
-            continue
-        it["v2ex_id"] = tid
-        m = _V2EX_MARK.search(it.get("description") or "")
-        cnt = int(m.group(1)) if m else -1
-        hint = max(it.get("v2ex_hint") or 0, cnt if cnt >= 0 else 0)
-        if hint < V2EX_REPLY_MIN:
-            continue          # 回复太少，不抓
-        if cnt >= hint:
-            continue          # 上次抓到的条数已覆盖当前锚点，没有新回复
-        cand.append((it, tid))
-    cand.sort(key=lambda x: (parse_time(x[0].get("pubDate"))
-                             or datetime(1970, 1, 1, tzinfo=timezone.utc)),
-              reverse=True)
-    tried = ok = 0
-    for it, tid in cand:
-        if tried >= V2EX_REPLY_MAX:
-            print("  ! 达到单轮请求上限 %d，剩余主题下一轮继续补" % V2EX_REPLY_MAX)
-            break
-        tried += 1
-        try:
-            replies = v2ex_fetch_replies(tid)
-        except Exception as e:
-            code = getattr(e, "code", None)
-            print("  ! 评论抓取失败 topic=%s: %s" % (tid, e))
-            if code in (403, 429):
-                print("  ! 触发限流/拦截，本轮停止补评论（已补的保留）")
-                break
-            continue
-        total = len(replies)
-        base = _V2EX_MARK.sub("", _V2EX_BLK.sub("", it.get("description") or "")).rstrip()
-        blk, shown = v2ex_block(tid, replies, total)
-        if blk:
-            it["description"] = "%s\n%s<!--v2ex:cnt=%d-->" % (base, blk, total)
-            ok += 1
-        elif base:
-            it["description"] = "%s<!--v2ex:cnt=%d-->" % (base, total)
-        time.sleep(0.4)
-    print("  · 评论补抓 %d 个主题，成功 %d 个" % (tried, ok))
-    return ok
 
 
 def write_archive(path, name, items):
@@ -1232,7 +513,7 @@ def write_archive(path, name, items):
         '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">',
         "<channel>",
         "<title>%s · 24h 归档</title>" % name,
-        "<link>https://github.com/nomad-earth/kindleear-rss-push</link>",
+        "<link>%s</link>" % (os.environ.get("KE_FEED_SITE_URL") or "https://example.com/feeds"),
         "<description>由 feed-capture 每 2 小时采样并累积的去重归档，"
         "弥补源站 feed 只保留最近数十条的缺陷</description>",
         "<language>zh-cn</language>",
@@ -1259,6 +540,33 @@ def write_archive(path, name, items):
 def cdata_escape(s):
     return "<![CDATA[%s]]>" % s.replace("]]>", "]]&gt;")
 
+
+# ---- 私有插件加载：站点清单（数据）+ 站点专属解析器（代码）----
+def _load_private_layers():
+    global SOURCES, SITE_SOURCES
+    cfg = os.environ.get("KE_SOURCES_JSON") or os.path.join(REPO_ROOT, "sources", "registry.json")
+    try:
+        with open(cfg, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            SOURCES = loaded
+    except Exception as exc:
+        print("[capture_feed] 源清单未加载：%s (%s)" % (cfg, exc))
+    cfg = os.environ.get("KE_SITES_JSON") or os.path.join(REPO_ROOT, "sources", "sites.json")
+    try:
+        with open(cfg, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            SITE_SOURCES = loaded
+    except Exception as exc:
+        print("[capture_feed] 站点清单未加载：%s (%s)" % (cfg, exc))
+    plug = os.environ.get("KE_PLUGINS") or os.path.join(REPO_ROOT, "sources", "plugins.py")
+    if os.path.exists(plug):
+        try:
+            exec(compile(open(plug, encoding="utf-8").read(), plug, "exec"), globals())
+        except Exception as exc:
+            print("[capture_feed] 站点插件加载失败：%s (%s)" % (plug, exc))
+_load_private_layers()
 
 def main():
     # --only name1,name2  只跑指定源（本机抓被机房 IP 封禁的站点时用）
@@ -1291,7 +599,7 @@ def main():
                 live = (row.get("live_feed") or "").strip()
                 if not live or live.startswith("http://127.0.0.1"):
                     continue
-                # 本机住宅 IP 专抓源（news.sznews.com 对机房 IP 整站 514/567）。
+                # 仅住宅 IP 可抓的源（机房 IP 会被整站拒绝）。
                 # 2026-12-13 复测：Substack/Medium 从 Actions 直连均为 200，
                 # 不再属于本类，已交回云端抓取。
                 if row["id"].split(":", 1)[-1] in LOCAL_ONLY:
@@ -1370,7 +678,8 @@ def main():
             for attempt in range(FAIL_RETRY + 1):
                 try:
                     body = http_get_cn(u) if cfg.get("cn_fetch") else http_get(u)
-                    got = run_parser(PAGE_PARSERS[parser], body, cfg) if parser else parse_items(body)
+                    got = run_parser(PAGE_PARSERS[parser], body, cfg) \
+                    if (parser and PAGE_PARSERS.get(parser) and globals().get("run_parser")) else parse_items(body)
                     break
                 except Exception as e:
                     err = e
@@ -1448,7 +757,7 @@ def main():
                 merged[it["link"]] = it
         before_keys = set(merged.keys())
 
-        # 深圳新闻：原站封机房 IP，只有这里（境内云主机）能拿到正文，
+        # 仅住宅/境内 IP 可抓的源：机房 IP 拿不到正文，
         # 所以必须在这一步把正文写进 description，别指望投递端再去抓页面。
         if parser == "sznews":
             rich = {k for k, v in merged.items()
@@ -1524,7 +833,7 @@ def main():
                     print("  ! 正文过短，保留标题 %s" % it["link"])
             print("  · 气象正文补抓 %d 篇" % n)
 
-        # 界面：calibre 可读正文提取算法在其文章页上失败，归档侧直接补抓段落。
+        # 可读正文提取在部分文章页会失败，归档侧直接补抓段落。
         if name == "jiemian":
             rich = {k for k, v in merged.items()
                     if len(re.sub(r'<[^>]+>', '', v.get("description") or "")) >= JIEMIAN_BODY_MIN}
@@ -1599,9 +908,11 @@ def main():
 
         # V2EX 评论注入：放在窗口过滤之后，只给真正会进简报的条目补，别浪费配额。
         if name == "v2ex_share":
-            v2ex_inject(kept)
+            if globals().get("v2ex_inject"):
+                v2ex_inject(kept)
         if name == "appinn_forum":
-            appinn_enrich(kept)
+            if globals().get("appinn_enrich"):
+                appinn_enrich(kept)
 
         times = [parse_time(i.get("pubDate")) for i in kept]
         times = [t for t in times if t]
