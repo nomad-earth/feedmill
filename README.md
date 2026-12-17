@@ -67,3 +67,18 @@ See `examples/pipeline-example.yml` for a GitHub Actions shape.
 ## License
 
 MIT — see `LICENSE`. Upstream KindleEar is MIT; see `NOTICE`.
+
+## Running the production pipeline from this repo
+
+`capture.yml` and `deliver.yml` execute **this repository's** scripts directly; the
+private data repository is only a data source, cloned into `work/` with a token from
+repository secrets (`SYNC_TOKEN`, `SYNC_REPO`).
+
+Data that never lives here: subscription list (`sources/registry.json`,
+`sources/registry.tsv`), per-pass source plans (`sources/capture-plan-*.txt`), archived
+feeds (`feeds/`), the KindleEar database and its credentials, the dedup ledger,
+covers, and logs. Set `KE_REPO_ROOT` / `KE_FEED_DIR` / `KE_SOURCES_JSON` to point the
+scripts at that data directory.
+
+`tools/emit_masks.py` emits `::add-mask::` for every source title and URL found in
+those files, so Actions logs show `***` instead of the subscription list.
