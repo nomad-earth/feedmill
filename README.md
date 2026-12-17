@@ -8,10 +8,15 @@ KindleEar-compatible deployment.
 - **EPUB sanitiser** — strips mobile viewport metas, external links, unsafe tags;
   repairs malformed pages; normalises language metadata and CSS so the file survives
   an e-reader conversion path.
-- **Delivery window gate** — computes how far back to fetch from the last successful
-  send instead of a hard-coded 24 h, with a 1 h overlap and a 6–36 h clamp.
-- **Dedup ledger** — records the URLs that actually made it into the delivered book,
-  so feeds that mangle their timestamps cannot push duplicates.
+- **Delivery window gate** — computes a fixed absolute window from the last successful
+  send instead of a hard-coded 24 h, with a 12 h retry overlap and a 6–168 h clamp;
+  overlap entries are suppressed by the ledger after a successful build.
+- **Issue lock and archived retry** — each logical date has a `daily-YYYY-MM-DD`
+  release, article manifest and checksum record. A failed or confirmed retry re-sends
+  the archived EPUB instead of rebuilding a different selection.
+- **Dedup ledger** — records raw URLs, normalized URLs and conservative
+  source/title/date fingerprints left after in-book filtering, so tracking parameters
+  and transient source failures do not cause duplicates or permanent gaps.
 - **In-container patches** — small, fail-safe patches for upstream reader source trees
   (a KindleEar-style tree works out of the box)
   (article cap, TOC anchor + button, configurable window, cover handling). They edit
@@ -37,7 +42,7 @@ python3 tools/make_fixture.py                     # build the sample EPUB
 python3 scripts/demo_build.py \
     --input tests/fixtures/sample.epub \
     --output out/demo.epub
-python3 -m unittest discover -s tests -v          # 19 tests, no network, no secrets
+python3 -m unittest discover -s tests -v          # offline tests, no network/secrets
 ```
 
 `demo_build.py` writes the rebuilt EPUB and prints a JSON report
@@ -62,7 +67,10 @@ KE_DATA_DIR=./data python3 scripts/ledger_after.py
 
 Environment knobs: `KE_DATA_DIR` (where `last_send.json` / `sent_urls.json.gz` /
 `last_build_urls.txt` live, default `data`), `EBOOK_SAVE_DIR` (default `/data/books`),
-`KE_NOTES` (per-sentence annotation injection, off by default).
+`KE_OVERLAP_HOURS` / `KE_MAX_WINDOW_HOURS` (default `12` / `168`),
+`KE_LEDGER_KEEP_HOURS` (default `168`), `KE_REQUIRE_RECORD_MARKER=1` (fail closed when
+the in-container article recorder did not run), and `KE_NOTES` (per-sentence annotation
+injection, off by default).
 
 See `examples/pipeline-example.yml` for a GitHub Actions shape.
 
