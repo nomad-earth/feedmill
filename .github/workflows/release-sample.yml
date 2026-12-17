@@ -1,0 +1,38 @@
+name: release-sample
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate the fixture EPUB
+        run: python3 tools/make_fixture.py
+
+      - name: Build the sample
+        run: |
+          python3 scripts/demo_build.py \
+            --input tests/fixtures/sample.epub \
+            --output out/demo.epub \
+            --report out/report.json
+          python3 tools/verify_demo.py --epub out/demo.epub --report out/report.json
+
+      - name: Publish sample artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "$TAG" --notes "sample EPUB built from tests/fixtures/sample.epub"
+          gh release upload "$TAG" out/demo.epub out/report.json --clobber

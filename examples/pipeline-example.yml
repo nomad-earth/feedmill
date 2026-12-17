@@ -1,0 +1,40 @@
+# Example: how this toolkit plugs into a daily RSS → EPUB → Kindle pipeline.
+# Copy-pasteable shape only. It reads no private feed list and needs no secrets
+# beyond whatever your own build step requires.
+name: example-pipeline
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 22 * * *"     # 06:00 Asia/Shanghai
+
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decide how far back to fetch
+        id: gate
+        env:
+          KE_DATA_DIR: ./data
+        run: python3 scripts/window_gate.py
+
+      # Your build step lives here: fetch feeds, render the book. It owns its own
+      # registry, archive and credentials — this toolkit deliberately does not.
+      - name: Build the book
+        run: echo "replace with your KindleEar (or other) build"
+
+      - name: Sanitise the built EPUB
+        run: |
+          python3 scripts/demo_build.py \
+            --input data/books/book.epub \
+            --output data/books/book.fixed.epub
+
+      - name: Send to Kindle
+        run: echo "replace with your own SMTP / send step"
+
+      - name: Advance the dedup ledger (only after a confirmed send)
+        env:
+          KE_DATA_DIR: ./data
+        run: python3 scripts/ledger_after.py

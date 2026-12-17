@@ -1,0 +1,38 @@
+name: build-sample
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate the fixture EPUB
+        run: python3 tools/make_fixture.py
+
+      - name: Run the post-processing chain
+        run: |
+          python3 scripts/demo_build.py \
+            --input tests/fixtures/sample.epub \
+            --output out/demo.epub \
+            --report out/report.json
+
+      - name: Verify the rebuilt package
+        run: python3 tools/verify_demo.py --epub out/demo.epub --report out/report.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-epub
+          path: |
+            out/demo.epub
+            out/report.json

@@ -1,0 +1,69 @@
+# rss-to-kindle toolkit
+
+A small, dependency-free companion toolkit for **KindleEar-based** RSS → EPUB → Kindle
+pipelines. It handles the part that sits *after* the book is built:
+
+- **EPUB sanitiser** — strips mobile viewport metas, external links, unsafe tags;
+  repairs malformed pages; normalises language metadata and CSS so the file survives
+  the Kindle conversion path.
+- **Delivery window gate** — computes how far back to fetch from the last successful
+  send instead of a hard-coded 24 h, with a 1 h overlap and a 6–36 h clamp.
+- **Dedup ledger** — records the URLs that actually made it into the delivered book,
+  so feeds that mangle their timestamps cannot push duplicates.
+- **In-container patches** — small, fail-safe patches for the KindleEar source tree
+  (article cap, TOC anchor + button, configurable window, cover handling). They edit
+  anchor points and skip with a warning when an anchor is missing.
+
+Nothing here fetches feeds, holds a subscription list, or sends mail: the pipeline
+that uses this toolkit owns its own feed registry, archive and credentials.
+
+## Quick start
+
+```bash
+python3 tools/make_fixture.py                     # build the sample EPUB
+python3 scripts/demo_build.py \
+    --input tests/fixtures/sample.epub \
+    --output out/demo.epub
+python3 -m unittest discover -s tests -v          # 15 tests, no network, no secrets
+```
+
+`demo_build.py` writes the rebuilt EPUB and prints a JSON report
+(`status`, byte counts, how many viewport metas / external links were removed).
+
+## Requirements
+
+Python 3.9+ and the standard library. No third-party packages, no credentials.
+
+## How it plugs into a pipeline
+
+```bash
+# 1. before building: decide the window
+KE_DATA_DIR=./data python3 scripts/window_gate.py        # writes days=… to $GITHUB_OUTPUT
+
+# 2. build the book with KindleEar (outside this repo), then sanitise it
+python3 scripts/demo_build.py --input book.epub --output book.fixed.epub
+
+# 3. after a confirmed send: advance the ledger
+KE_DATA_DIR=./data python3 scripts/ledger_after.py
+```
+
+Environment knobs: `KE_DATA_DIR` (where `last_send.json` / `sent_urls.json.gz` /
+`last_build_urls.txt` live, default `data`), `EBOOK_SAVE_DIR` (default `/data/books`),
+`KE_NOTES` (per-sentence annotation injection, off by default).
+
+See `examples/pipeline-example.yml` for a GitHub Actions shape.
+
+## Scope and honesty
+
+- These are the scripts a private daily pipeline actually runs; the code is
+  published as-is, with the fixture standing in for a real digest.
+- No feed list, no archive, no mailbox address, no token is included — by design.
+- The KindleEar patches target upstream code at runtime; upstream
+  [KindleEar](https://github.com/cdhigh/KindleEar) is MIT licensed and is **not**
+  vendored here.
+- A public CI run of this repository proves the code builds and the tests pass. It
+  is not a claim that any particular deployment is compliant with GitHub's terms.
+
+## License
+
+MIT — see `LICENSE`. Upstream KindleEar is MIT; see `NOTICE`.
