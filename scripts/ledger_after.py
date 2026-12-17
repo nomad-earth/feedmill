@@ -13,7 +13,7 @@ DATA = os.environ.get('KE_DATA_DIR', 'data')
 MANIFEST = os.path.join(DATA, 'last_build_urls.txt')
 LEDGER = os.path.join(DATA, 'sent_urls.json.gz')
 LAST = os.path.join(DATA, 'last_send.json')
-KEEP_HOURS = 48
+KEEP_HOURS = 72
 
 urls = []
 try:
