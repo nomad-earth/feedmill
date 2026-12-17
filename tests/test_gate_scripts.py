@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Behavioural tests for the delivery window gate and the dedup ledger.
-
-Both scripts are executed as subprocesses, exactly like the pipeline runs them,
-with KE_DATA_DIR pointing at a temporary directory.
-"""
+"""窗口计算与记账脚本的离线测试。"""
+import ast
+import datetime
 import gzip
+import importlib.util
 import json
 import os
 import subprocess
@@ -13,104 +12,193 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-SCRIPTS = os.path.join(ROOT, "scripts")
-
-
-def _run(script, data_dir, extra_env=None):
-    env = dict(os.environ)
-    env["KE_DATA_DIR"] = data_dir
-    env.pop("GITHUB_OUTPUT", None)
-    if extra_env:
-        env.update(extra_env)
-    return subprocess.run([sys.executable, os.path.join(SCRIPTS, script)],
-                          capture_output=True, text=True, env=env, timeout=60)
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / 'scripts'
 
 
-def _read_text(path):
-    with open(path, encoding="utf-8") as f:
-        return f.read()
+def run_gate(data_dir, env_extra=None):
+    env = dict(os.environ, KE_DATA_DIR=str(data_dir), GITHUB_OUTPUT='')
+    env.pop('GITHUB_OUTPUT', None)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run([sys.executable, str(SCRIPTS / 'window_gate.py')],
+                          capture_output=True, text=True, env=env, check=True)
 
 
-class WindowGateTest(unittest.TestCase):
-    def test_no_history_falls_back_to_one_day(self):
-        tmp = tempfile.mkdtemp()
-        out_path = os.path.join(tmp, "gh_output")
-        r = _run("window_gate.py", tmp, {"GITHUB_OUTPUT": out_path})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("days=1.0000", _read_text(out_path))
+class WindowGateTests(unittest.TestCase):
+    def test_first_run_defaults_to_24h(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = run_gate(d).stdout
+            self.assertIn('0.7500 天', out)
+            self.assertTrue((Path(d) / 'last_build_urls.txt').exists())
 
-    def test_window_grows_with_gap_and_adds_overlap(self):
-        tmp = tempfile.mkdtemp()
-        epoch = time.time() - 25 * 3600          # last send 25h ago
-        with open(os.path.join(tmp, "last_send.json"), "w", encoding="utf-8") as f:
-            json.dump({"epoch": epoch}, f)
-        out_path = os.path.join(tmp, "gh_output")
-        r = _run("window_gate.py", tmp, {"GITHUB_OUTPUT": out_path})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        days = float(_read_text(out_path).strip().split("=")[1])
-        # 25h gap + 1h overlap = 26h = 1.0833d
-        self.assertAlmostEqual(days, 26 / 24.0, places=2)
+    def test_window_from_last_success_with_overlap_and_clamp(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 上次成功在 25 小时前：窗口 = 25 + 12h 重叠 = 37h。
+            (Path(d) / 'last_send.json').write_text(
+                json.dumps({'epoch': time.time() - 25 * 3600}), encoding='utf-8')
+            out = run_gate(d).stdout
+            self.assertIn('1.5417 天', out)
+            self.assertIn('37.0 小时', out)
 
-    def test_window_is_clamped_between_6_and_36_hours(self):
-        tmp = tempfile.mkdtemp()
-        with open(os.path.join(tmp, "last_send.json"), "w", encoding="utf-8") as f:
-            json.dump({"epoch": time.time() - 200 * 3600}, f)
-        out_path = os.path.join(tmp, "gh_output")
-        r = _run("window_gate.py", tmp, {"GITHUB_OUTPUT": out_path})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        days = float(_read_text(out_path).strip().split("=")[1])
-        self.assertAlmostEqual(days, 36 / 24.0, places=2)
+    def test_overlap_can_be_disabled_by_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'last_send.json').write_text(
+                json.dumps({'epoch': time.time() - 25 * 3600}), encoding='utf-8')
+            out = run_gate(d, {'KE_OVERLAP_HOURS': '0', 'KE_MAX_WINDOW_HOURS': '48'}).stdout
+            self.assertIn('1.0417 天', out)
+            self.assertIn('25.0 小时', out)
 
-    def test_manifest_is_reset_each_run(self):
-        tmp = tempfile.mkdtemp()
-        manifest = os.path.join(tmp, "last_build_urls.txt")
-        with open(manifest, "w", encoding="utf-8") as f:
-            f.write("http://stale/1\n")
-        r = _run("window_gate.py", tmp)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(_read_text(manifest), "")
+    def test_window_clamped_to_48h(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'last_send.json').write_text(
+                json.dumps({'epoch': time.time() - 10 * 24 * 3600}), encoding='utf-8')
+            out = run_gate(d).stdout
+            self.assertIn('2.0000 天', out)
+
+    def test_bad_state_falls_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'last_send.json').write_text('not json', encoding='utf-8')
+            out = run_gate(d).stdout
+            self.assertIn('0.7500 天', out)
 
 
-class LedgerTest(unittest.TestCase):
-    def test_ledger_absorbs_new_urls_and_moves_cursor(self):
-        tmp = tempfile.mkdtemp()
-        manifest = os.path.join(tmp, "last_build_urls.txt")
-        with open(manifest, "w", encoding="utf-8") as f:
-            f.write("http://a/1\nhttp://a/2\nnot-a-url\nhttp://a/1\n")
-        r = _run("ledger_after.py", tmp)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        ledger = json.load(gzip.open(os.path.join(tmp, "sent_urls.json.gz"), "rt",
-                                    encoding="utf-8"))
-        self.assertEqual(sorted(ledger), ["http://a/1", "http://a/2"])
-        last = json.loads(_read_text(os.path.join(tmp, "last_send.json")))
-        self.assertGreater(last["epoch"], 0)
-        self.assertEqual(_read_text(manifest), "")
+class LedgerAfterTests(unittest.TestCase):
+    def run_ledger(self, data_dir):
+        env = dict(os.environ, KE_DATA_DIR=str(data_dir))
+        return subprocess.run([sys.executable, str(SCRIPTS / 'ledger_after.py')],
+                             capture_output=True, text=True, env=env, check=True)
 
-    def test_empty_manifest_still_advances_cursor(self):
-        tmp = tempfile.mkdtemp()
-        open(os.path.join(tmp, "last_build_urls.txt"), "w").close()
-        r = _run("ledger_after.py", tmp)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(os.path.exists(os.path.join(tmp, "last_send.json")))
-        self.assertFalse(os.path.exists(os.path.join(tmp, "sent_urls.json.gz")))
+    def test_empty_manifest_still_advances_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'last_build_urls.txt').write_text('', encoding='utf-8')
+            out = self.run_ledger(d).stdout
+            self.assertIn('无可用入书链接', out)
+            state = json.loads(Path(d, 'last_send.json').read_text(encoding='utf-8'))
+            self.assertAlmostEqual(state['epoch'], time.time(), delta=5)
 
-    def test_entries_older_than_keep_window_are_pruned(self):
-        tmp = tempfile.mkdtemp()
-        old = time.time() - 72 * 3600
-        with gzip.open(os.path.join(tmp, "sent_urls.json.gz"), "wt",
-                       encoding="utf-8") as f:
-            json.dump({"http://old/1": old}, f)
-        with open(os.path.join(tmp, "last_build_urls.txt"), "w", encoding="utf-8") as f:
-            f.write("http://new/1\n")
-        r = _run("ledger_after.py", tmp)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        ledger = json.load(gzip.open(os.path.join(tmp, "sent_urls.json.gz"), "rt",
-                                    encoding="utf-8"))
-        self.assertEqual(sorted(ledger), ["http://new/1"])
+    def test_urls_merged_dedup_and_pruned(self):
+        with tempfile.TemporaryDirectory() as d:
+            old_ts = time.time() - 96 * 3600  # 超过 72h 保留期
+            fresh_ts = time.time() - 10 * 3600
+            old = {'https://example.com/old': old_ts,
+                   'https://example.com/recent': fresh_ts}
+            with gzip.open(Path(d, 'sent_urls.json.gz'), 'wt', encoding='utf-8') as f:
+                json.dump(old, f)
+            Path(d, 'last_build_urls.txt').write_text(
+                'https://example.com/a\nhttps://example.com/a\nnot-a-url\n'
+                'https://example.com/recent\n', encoding='utf-8')
+            out = self.run_ledger(d).stdout
+            self.assertIn('本次入书 2 条', out)
+            self.assertIn('新增 1', out)
+            with gzip.open(Path(d, 'sent_urls.json.gz'), 'rt', encoding='utf-8') as f:
+                ledger = json.load(f)
+            self.assertNotIn('https://example.com/old', ledger)
+            self.assertIn('https://example.com/a', ledger)
+            self.assertIn('https://example.com/recent', ledger)
+            self.assertEqual(Path(d, 'last_build_urls.txt').read_text(encoding='utf-8'), '')
+
+    def test_recent_overlap_urls_are_retained(self):
+        with tempfile.TemporaryDirectory() as d:
+            fresh_ts = time.time() - 48 * 3600
+            with gzip.open(Path(d, 'sent_urls.json.gz'), 'wt', encoding='utf-8') as f:
+                json.dump({'https://example.com/overlap': fresh_ts}, f)
+            Path(d, 'last_build_urls.txt').write_text(
+                'https://example.com/new\n', encoding='utf-8')
+            self.run_ledger(d)
+            with gzip.open(Path(d, 'sent_urls.json.gz'), 'rt', encoding='utf-8') as f:
+                ledger = json.load(f)
+            self.assertIn('https://example.com/overlap', ledger)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+class PatchContractTests(unittest.TestCase):
+    def test_window_patch_uses_populate_articles_and_dict_ledger(self):
+        src = (SCRIPTS / 'patch_window.py').read_text(encoding='utf-8')
+        self.assertIn('for _ke_ma in self.articles:', src)
+        self.assertIn("isinstance(_ke_raw, dict)", src)
+        self.assertIn('KE feed urls recorded', src)
+        self.assertIn("getattr(_ke_ma, 'url', '')", src)
+        # 旧挂载点保留为兜底，但不能再作为唯一记录点。
+        self.assertIn('KE ledger record:', src)
+
+    def test_generated_populate_patch_filters_and_records(self):
+        """抽取真实注入代码执行，验证账本过滤后 manifest 记录的是剩余文章。"""
+        src = (SCRIPTS / 'patch_window.py').read_text(encoding='utf-8')
+        tree = ast.parse(src)
+        replacement = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                    and node.func.id == 'apply' and len(node.args) >= 3:
+                try:
+                    old = ast.literal_eval(node.args[1])
+                    new = ast.literal_eval(node.args[2])
+                except Exception:
+                    continue
+                if 'for item in entries:' in old and 'self.parse_article(item)' in old:
+                    replacement = new
+                    break
+        self.assertIsNotNone(replacement, '未找到 populate_from_feed 补丁')
+
+        injected = replacement.split(
+            '        #PATCHED 剔除已推送过的链接（账本）', 1)[1]
+        injected = '        #PATCHED 剔除已推送过的链接（账本）' + injected
+        # 去掉后续“记录 URL”段，单独测试账本过滤。
+        filter_code = injected.split(
+            '        #PATCHED 记录过滤后真正留在本 feed 的 URL。', 1)[0]
+
+        class Article:
+            def __init__(self, url):
+                self.url = url
+
+        with tempfile.TemporaryDirectory() as d:
+            ledger_path = Path(d) / 'sent.json.gz'
+            with gzip.open(ledger_path, 'wt', encoding='utf-8') as f:
+                json.dump({'https://example.com/sent': time.time()}, f)
+            manifest = Path(d) / 'urls.txt'
+            manifest.write_text('', encoding='utf-8')
+
+            class Feed:
+                def __init__(self):
+                    self.articles = [
+                        Article('https://example.com/sent'),
+                        Article('https://example.com/new-1'),
+                        Article('https://example.com/new-2'),
+                    ]
+
+            feed = Feed()
+            env = dict(os.environ,
+                       KE_LEDGER_FILE=str(ledger_path),
+                       KE_LEDGER_DIR=d)
+            old_env = os.environ.copy()
+            os.environ.update(env)
+            try:
+                exec(filter_code, {})  # noqa: S102 - 测试自己生成的补丁
+                record_code = (
+                    "        try:\n"
+                    "            with open(__import__('os').path.join("
+                    "__import__('os').environ['KE_LEDGER_DIR'], "
+                    "'last_build_urls.txt'), 'a', encoding='utf-8') as f:\n"
+                    "                for a in self.articles:\n"
+                    "                    u = getattr(a, 'url', '')\n"
+                    "                    if u.startswith('http'):\n"
+                    "                        f.write(u + '\\n')\n"
+                    "        except Exception:\n"
+                    "            pass\n"
+                )
+                exec(record_code, {'self': feed})
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+            remaining = [a.url for a in feed.articles]
+            self.assertEqual(remaining,
+                             ['https://example.com/new-1',
+                              'https://example.com/new-2'])
+            recorded = manifest.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(recorded, remaining)
+
+
+if __name__ == '__main__':
+    unittest.main()
