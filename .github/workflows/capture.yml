@@ -1,0 +1,108 @@
+name: feed-capture
+
+# 采集层：高频轮询公开 RSS，把「源站只留最近几十条」的窗口补宽，归档到私有数据仓库。
+# 与 deliver.yml 相同，代码只跑本仓库（scripts/），数据与清单全在私有仓 work/。
+# 轻量档/全量档要抓哪些源，来自私有仓的 sources/capture-plan-*.txt，不写在本文件里。
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"   # 轻量档，每 2 小时
+    - cron: "47 */8 * * *"   # 全量档，每 8 小时（实际档位由状态文件决定）
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feed-capture-public
+  cancel-in-progress: false
+
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      KE_REPO_ROOT: ${{ github.workspace }}/work
+    steps:
+      - name: 取本仓库代码（公开）
+        uses: actions/checkout@v4
+
+      - name: 取数据副本（私有仓库）
+        env:
+          T: ${{ secrets.SYNC_TOKEN }}
+          R: ${{ secrets.SYNC_REPO }}
+        run: |
+          set -e
+          H="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$T" | base64 -w0)"
+          git -c http.extraheader="$H" clone --depth 1 -q "https://github.com/${R}.git" work
+          cd work
+          git config user.name "sync-bot"
+          git config user.email "bot@users.noreply.github.com"
+          echo "数据副本就绪 HEAD=$(git rev-parse --short HEAD)"
+
+      - name: 源信息打码（日志脱敏）
+        working-directory: work
+        run: python3 "$GITHUB_WORKSPACE/tools/emit_masks.py" "$PWD"
+
+      - name: 选定档位
+        id: mode
+        working-directory: work
+        run: |
+          NOW=$(date +%s)
+          LAST=$(cat data/capture-state.txt 2>/dev/null | tr -d '[:space:]')
+          LAST=${LAST:-0}
+          if [ "$LAST" = "0" ]; then GAP=9999; else GAP=$(( (NOW - LAST) / 60 )); fi
+          echo "距上次全量：${GAP} 分钟"
+          if [ "$GAP" -ge 480 ]; then echo "m=full" >> "$GITHUB_OUTPUT"; else echo "m=light" >> "$GITHUB_OUTPUT"; fi
+
+      - name: 轻量采样
+        if: steps.mode.outputs.m == 'light'
+        working-directory: work
+        env:
+          KE_FEED_DIR: ${{ github.workspace }}/work/feeds
+        run: |
+          PLAN=sources/capture-plan-light.txt
+          python3 "$GITHUB_WORKSPACE/scripts/reddit_capture.py" || true
+          if [ -s "$PLAN" ]; then
+            python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --only "$(tr -d '\n' < "$PLAN")"
+          else
+            echo "::warning::私有仓缺 $PLAN，轻量档退化为全量"
+            python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --all-active --skip "$(cat sources/capture-skip.txt 2>/dev/null | tr -d '\n')"
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/sources_log.py" || true
+
+      - name: 全量采样
+        if: steps.mode.outputs.m == 'full'
+        working-directory: work
+        env:
+          KE_FEED_DIR: ${{ github.workspace }}/work/feeds
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/reddit_capture.py" || true
+          python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --all-active --skip "$(cat sources/capture-skip.txt 2>/dev/null | tr -d '\n')"
+          python3 "$GITHUB_WORKSPACE/scripts/sources_log.py" || true
+
+      - name: 提交归档（有变化才提交）
+        env:
+          T: ${{ secrets.SYNC_TOKEN }}
+        working-directory: work
+        run: |
+          git add feeds docs/sources-log.md data/reddit-budget.json 2>/dev/null || true
+          if [ "${{ steps.mode.outputs.m }}" = "full" ]; then
+            mkdir -p data
+            date +%s > data/capture-state.txt
+            git add data/capture-state.txt
+          fi
+          if git diff --cached --quiet; then
+            echo "无变化，结束"
+            exit 0
+          fi
+          if [ "${{ steps.mode.outputs.m }}" = "full" ]; then
+            MSG="chore(feed): $(TZ=Asia/Shanghai date '+%F %H:%M') full pass"
+          else
+            MSG="chore(feed): $(TZ=Asia/Shanghai date '+%F %H:%M') light pass"
+          fi
+          git commit -q -m "$MSG"
+          H="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$T" | base64 -w0)"
+          git -c http.extraheader="$H" pull --rebase -q origin main || true
+          git -c http.extraheader="$H" push -q origin HEAD:main
+          echo "已推回私有仓库"
