@@ -1,25 +1,19 @@
 name: kindle-daily-deliver
 
-# 本仓库是完整可跑的流水线本体：抓取解析、出书、发信、后处理脚本都在 scripts/。
-# workflow 只在「本仓库」执行代码；私有数据仓库仅提供数据（源清单、归档 feed、
-# KindleEar 数据库、账本、封面），通过 secret 里的 token 克隆到 work/，跑完把
-# 账本与成品推回私有仓库。Actions 显示日志经 ::add-mask:: 打码；deliver.log
-# 不作为公开 artifact 上传，排障尾部写回私有数据仓。
+# 公开仓只放通用执行代码；源清单、数据库、账本、期号状态和成品均在私有数据仓。
+# 同一逻辑日期使用 daily-YYYY-MM-DD Release 锁定 EPUB；失败重试优先原样重发。
 
 on:
   schedule:
-    # 每 30 分钟一个哨兵。gate 先做轻量预检（只读几个 KB 的状态文件），
-    # 当天已送达就直接 3 秒退出；未送达才真正 clone + 投递。
-    # GitHub 的 cron 是「尽力而为」，多哨兵保证总会撞上一个。
     - cron: "3,33 * * * *"
   workflow_dispatch:
     inputs:
       force:
-        description: 忽略当日去重，强制投递一份
+        description: 忽略当日去重；若当期成品已锁定，则原样重发同一期
         type: boolean
         default: false
       test:
-        description: 测试模式：仍会真实发信，但不记账、不推进窗口；不能替代确认补发
+        description: 测试模式：仍会真实发信，但不记账、不推进窗口、不写期号
         type: boolean
         default: false
       window_days:
@@ -27,7 +21,7 @@ on:
         type: string
         default: ""
       confirm:
-        description: 当日已投递后仍要完整重建补发时，精确填 RESEND-YYYY-MM-DD
+        description: 精确填 RESEND-YYYY-MM-DD，原样重发该期已锁定 EPUB；无成品时才重建
         type: string
         default: ""
 
@@ -50,7 +44,7 @@ jobs:
         id: gate
         run: |
           python3 - <<'PY'
-          import os, json, base64, urllib.request, datetime, hashlib
+          import os, json, base64, urllib.request, datetime, hashlib, re
 
           token = os.environ["SYNC_TOKEN"]
           repo = os.environ["SYNC_REPO"]
@@ -73,18 +67,27 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as fp:
                   fp.write("%s=%s\n" % (k, v))
 
-          today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y-%m-%d")
-          hour = int(datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%H"))
+          tz = datetime.timezone(datetime.timedelta(hours=8))
+          today = datetime.datetime.now(tz).strftime("%Y-%m-%d")
+          hour = int(datetime.datetime.now(tz).strftime("%H"))
           last_success = get("logs/last-success-date.txt")[0].strip()
-          resend, resend_sha = get("trigger/resend.txt")
+          resend, _ = get("trigger/resend.txt")
           last_fp = get("logs/last-resend.txt")[0].strip()
+          confirm = os.environ.get("CONFIRM_INPUT", "").strip()
+          force = os.environ.get("FORCE_INPUT", "") == "true"
+          test = os.environ.get("TEST_INPUT", "") == "true"
+          window_input = os.environ.get("WINDOW_INPUT", "").strip()
 
-          print("today=%s hour=%s last_success=%s event=%s" % (today, hour, last_success, os.environ.get("GITHUB_EVENT_NAME")))
+          issue_date = today
+          m = re.fullmatch(r"RESEND-(\d{4}-\d{2}-\d{2})", confirm)
+          if m:
+              issue_date = m.group(1)
 
-          # 1) 补发请求：trigger/resend.txt 内容指纹变了，就强制投一次（窗口取文件里的天数）
+          print("today=%s issue=%s hour=%s last_success=%s event=%s" %
+                (today, issue_date, hour, last_success, os.environ.get("GITHUB_EVENT_NAME")))
+
           if resend:
               fp = hashlib.sha1(resend.encode("utf-8")).hexdigest()[:12]
-              print("resend_fp=%s last_fp=%s" % (fp, last_fp))
               if fp != last_fp:
                   wf = "1.0"
                   for ch in resend.replace("\n", " ").split(" "):
@@ -94,38 +97,67 @@ jobs:
                           break
                       except Exception:
                           continue
-                  out("run", "true"); out("force_window", wf)
+                  out("run", "true")
+                  out("mode", "resend")
+                  out("issue_date", today)
+                  out("force_window", wf)
                   out("resend_fp", fp)
-                  print("补发通道：窗口 %s 天（指纹 %s）" % (wf, fp))
+                  print("补发通道：窗口 %s 天（指纹 %s）；优先复用锁定成品" % (wf, fp))
                   raise SystemExit(0)
 
-          # 2) 当日去重；精确确认的补发按完整窗口重建，避免只取早上成功后的增量。
-          confirm = os.environ.get("CONFIRM_INPUT", "").strip()
-          confirmed_resend = confirm == "RESEND-" + today
-          if last_success == today and not confirmed_resend:
-              out("run", "false")
-              print("今天已有一封发出（%s）→ 跳过" % last_success)
-              raise SystemExit(0)
-
-          if confirmed_resend:
-              wf = os.environ.get("WINDOW_INPUT", "").strip() or "1.0"
+          if m:
+              wf = window_input or "1.0"
               out("run", "true")
+              out("mode", "resend")
+              out("issue_date", issue_date)
               out("force_window", wf)
-              out("confirmed_resend", "true")
-              print("确认补发：按 %s 天完整重建；本轮不使用旧账本过滤，发出后正常记账" % wf)
+              print("确认补发 %s：优先原样重发 Release 成品；无成品时按 %s 天重建" % (issue_date, wf))
               raise SystemExit(0)
 
-          # 3) 未到投递时间
-          if os.environ.get("TEST_INPUT", "") != "true" and hour < 6:
+          if last_success == today and not force:
               out("run", "false")
+              out("issue_date", today)
+              print("今天已有成功记录（%s）→ 跳过" % last_success)
+              raise SystemExit(0)
+
+          if force and last_success == today:
+              out("run", "true")
+              out("mode", "resend")
+              out("issue_date", today)
+              out("force_window", window_input or "")
+              print("手动 force：复用或补发当前锁定一期")
+              raise SystemExit(0)
+
+          if test:
+              out("run", "true")
+              out("mode", "test")
+              out("issue_date", today)
+              out("force_window", "1.0")
+              print("测试模式：固定 24 小时，不写正式状态")
+              raise SystemExit(0)
+
+          if window_input:
+              out("run", "true")
+              out("mode", "manual")
+              out("issue_date", today)
+              out("force_window", window_input)
+              print("手动窗口：%s 天" % window_input)
+              raise SystemExit(0)
+
+          if hour < 6:
+              out("run", "false")
+              out("issue_date", today)
               print("未到投递时间（北京 %d 点 < 6 点）→ 跳过" % hour)
               raise SystemExit(0)
 
           out("run", "true")
-          print("今天尚未送达 → 执行投递")
+          out("mode", "auto")
+          out("issue_date", today)
+          print("今天尚未确认送达 → 执行投递")
           PY
         env:
           CONFIRM_INPUT: ${{ inputs.confirm }}
+          FORCE_INPUT: ${{ inputs.force }}
           TEST_INPUT: ${{ inputs.test }}
           WINDOW_INPUT: ${{ inputs.window_days }}
 
@@ -143,30 +175,54 @@ jobs:
         working-directory: work
         run: python3 "$GITHUB_WORKSPACE/tools/emit_masks.py" "$PWD"
 
-      - name: 计算本次窗口（上次成功发送到现在）
+      - name: 计算固定窗口与构建起点
         id: win
         if: steps.gate.outputs.run == 'true'
         working-directory: work
         run: |
+          START_EPOCH=$(date +%s)
+          echo "start_epoch=$START_EPOCH" >> "$GITHUB_OUTPUT"
           if [ -n "${{ steps.gate.outputs.force_window }}" ]; then
-            echo "补发窗口：${{ steps.gate.outputs.force_window }} 天；构建时不做旧 URL 过滤，发送成功后仍合并正式账本"
+            export KE_FORCE_DAYS="${{ steps.gate.outputs.force_window }}"
             echo "days=${{ steps.gate.outputs.force_window }}" >> "$GITHUB_OUTPUT"
             echo "ledger=/data/__force_window_no_ledger__.gz" >> "$GITHUB_OUTPUT"
-          elif [ "${{ inputs.test }}" = "true" ]; then
-            echo "测试模式：窗口固定 24 小时，不写任何状态"
-            echo "days=1.0" >> "$GITHUB_OUTPUT"
-            echo "ledger=/data/__no_ledger__.gz" >> "$GITHUB_OUTPUT"
-          elif [ -n "${{ inputs.window_days }}" ]; then
-            echo "手动窗口：${{ inputs.window_days }} 天，本次不读账本"
-            echo "days=${{ inputs.window_days }}" >> "$GITHUB_OUTPUT"
-            echo "ledger=/data/__force_window_no_ledger__.gz" >> "$GITHUB_OUTPUT"
+            echo "补发/手动窗口：${KE_FORCE_DAYS} 天；构建期不读旧 URL 过滤，成功后合并账本"
           else
             KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/window_gate.py"
             echo "ledger=/data/sent_urls.json.gz" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: 投递前刷新 Reddit 预生成源
+      - name: 锁定逻辑期号并判断构建/复用
+        id: issue
         if: steps.gate.outputs.run == 'true'
+        working-directory: work
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          SYNC_REPO: ${{ secrets.SYNC_REPO }}
+        run: |
+          ARGS="prepare --date ${{ steps.gate.outputs.issue_date }} --mode ${{ steps.gate.outputs.mode }}"
+          if [ "${{ inputs.test }}" = "true" ]; then ARGS="$ARGS --test"; fi
+          KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/issue_store.py" $ARGS
+
+      - name: 提交窗口/期号锁
+        if: >-
+          steps.gate.outputs.run == 'true' &&
+          inputs.test != true &&
+          steps.issue.outputs.action != 'skip'
+        working-directory: work
+        run: |
+          git add -f data/issues data/window_override.json data/last_build_urls.txt data/last_build_items.jsonl 2>/dev/null || true
+          if git diff --cached --quiet; then echo "无需提交期号锁"; exit 0; fi
+          git commit -m "issue: 锁定 ${{ steps.gate.outputs.issue_date }} 投递窗口" || true
+          for i in 1 2 3; do
+            if git -c rebase.autoStash=true pull --rebase -q origin main && git push -q origin main; then
+              echo "期号锁已推送"; break
+            fi
+            echo "::warning::期号锁推送第 $i 次失败，3 秒后重试"; sleep 3
+          done
+
+      - name: 投递前刷新 Reddit 预生成源
+        if: steps.issue.outputs.action == 'build'
         working-directory: work
         continue-on-error: true
         env:
@@ -175,11 +231,11 @@ jobs:
         run: python3 "$GITHUB_WORKSPACE/scripts/reddit_capture.py" || true
 
       - name: Pull KindleEar image
-        if: steps.gate.outputs.run == 'true'
+        if: steps.issue.outputs.action == 'build'
         run: docker pull kindleear/kindleear:latest
 
       - name: 启动归档 feed 服务
-        if: steps.gate.outputs.run == 'true'
+        if: steps.issue.outputs.action == 'build'
         working-directory: work
         run: |
           nohup python3 -m http.server 8123 --bind 127.0.0.1 --directory "$PWD/feeds" \
@@ -193,12 +249,14 @@ jobs:
           fi
 
       - name: 按正文厚度自动切换全文模式
-        if: steps.gate.outputs.run == 'true'
+        if: steps.issue.outputs.action == 'build'
         working-directory: work
         run: KINDLEEAR_DB="$PWD/data/kindleear.db" KINDLEEAR_FEEDS="$PWD/feeds" python3 "$GITHUB_WORKSPACE/scripts/auto_fulltext.py" 2>&1 | tee /tmp/auto_fulltext.log
 
       - name: Deliver to Kindle
-        if: steps.gate.outputs.run == 'true'
+        id: deliver
+        if: steps.issue.outputs.action == 'build'
+        continue-on-error: true
         working-directory: work
         run: |
           docker run --rm --network host -v "$PWD/data:/data" \
@@ -208,47 +266,149 @@ jobs:
             -v "$GITHUB_WORKSPACE/scripts/patch_title.py:/patch_title.py:ro" \
             -v "$GITHUB_WORKSPACE/scripts/patch_toc.py:/patch_toc.py:ro" \
             -v "$GITHUB_WORKSPACE/scripts/patch_window.py:/patch_window.py:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/article_dedup.py:/patch_site/article_dedup.py:ro" \
             -v "$GITHUB_WORKSPACE/scripts/capture_sent.py:/patch_site/sitecustomize.py:ro" \
             -v "$GITHUB_WORKSPACE/scripts/collect_books.sh:/collect_books.sh:ro" \
             -e PYTHONPATH=/patch_site -e TZ=Asia/Shanghai -e EBOOK_SAVE_DIR=/data/books \
-            -e KE_WINDOW_DAYS=${{ steps.win.outputs.days }} -e KE_LEDGER_DIR=/data -e KE_LEDGER_FILE=${{ steps.win.outputs.ledger }} \
+            -e KE_WINDOW_DAYS=${{ steps.win.outputs.days }} \
+            -e KE_LEDGER_DIR=/data \
+            -e KE_LEDGER_FILE=${{ steps.win.outputs.ledger }} \
+            -e KE_DEDUP_DIR=/patch_site \
             --entrypoint sh kindleear/kindleear:latest -c "mkdir -p /data/books && python3 /patch_cover.py && python3 /patch_cap.py && python3 /patch_title.py && python3 /patch_toc.py && python3 /patch_window.py && python main.py deliver now; sh /collect_books.sh" 2>&1 | tee deliver.log
 
-      - name: 记账（仅在确实发出后）
-        if: steps.gate.outputs.run == 'true' && inputs.test != true
+      - name: 判定 SMTP 是否收下
+        id: sent
+        if: always() && steps.issue.outputs.action == 'build'
         working-directory: work
         run: |
-          if grep -qE 'Sent "[^"]+[.](epub|mobi|azw3)"' deliver.log; then
-            KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/ledger_after.py"
+          if [ -f deliver.log ] && grep -qE 'Sent "[^"]+[.](epub|mobi|azw3)"' deliver.log; then
+            echo "sent=true" >> "$GITHUB_OUTPUT"
+            echo "日志存在 Sent 记录"
           else
-            echo "本次未发出，不记账（窗口起点保持不变）"
+            echo "sent=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::未发现成功发送记录"
           fi
 
+      - name: 锁定本次 EPUB 与文章清单
+        id: built
+        if: always() && steps.issue.outputs.action == 'build'
+        working-directory: work
+        run: |
+          KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/issue_store.py" mark-built \
+            --date "${{ steps.gate.outputs.issue_date }}" \
+            --since-epoch "${{ steps.win.outputs.start_epoch }}"
+          if [ "${{ steps.sent.outputs.sent }}" = "true" ]; then STATUS=sent; else STATUS=failed; fi
+          KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/issue_store.py" mark-send \
+            --date "${{ steps.gate.outputs.issue_date }}" --log deliver.log --status "$STATUS" --source build
+
+      - name: 上传不可变成品 Release
+        if: always() && steps.issue.outputs.action == 'build'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          TAG="${{ steps.issue.outputs.tag }}"
+          DATE="${{ steps.gate.outputs.issue_date }}"
+          FILES=()
+          LIST="data/issues/${DATE}-files.txt"
+          if [ -f "$LIST" ]; then
+            while IFS= read -r name; do
+              [ -n "$name" ] && [ -f "data/books/$name" ] && FILES+=("data/books/$name")
+            done < "$LIST"
+          fi
+          MANIFEST="data/issues/${DATE}-items.jsonl"
+          if [ -f "$MANIFEST" ]; then FILES+=("$MANIFEST"); fi
+          if [ ${#FILES[@]} -eq 0 ]; then echo "没有可归档文件"; exit 0; fi
+          if gh release view "$TAG" -R "$SYNC_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$SYNC_REPO" --clobber "${FILES[@]}"
+          else
+            gh release create "$TAG" -R "$SYNC_REPO" --title "Daily digest ${{ steps.gate.outputs.issue_date }}" \
+              --notes "Immutable issue artifact and article identity manifest." "${FILES[@]}"
+          fi
+          echo "已归档 $TAG：${#FILES[@]} 个文件"
+
+      - name: 原样重发锁定 EPUB
+        id: resend
+        if: steps.issue.outputs.resend == 'true'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          TAG="${{ steps.issue.outputs.tag }}"
+          mkdir -p reuse-books
+          gh release download "$TAG" -R "$SYNC_REPO" --dir reuse-books --clobber \
+            --pattern "*.epub" --pattern "*.mobi" --pattern "*.azw3"
+          KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/send_saved.py" \
+            --dir reuse-books --db data/kindleear.db \
+            --issue-date "${{ steps.gate.outputs.issue_date }}"
+          KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/issue_store.py" mark-send \
+            --date "${{ steps.gate.outputs.issue_date }}" --status sent --source archived-resend
+
+      - name: 恢复期号文章清单（重试/记账修复）
+        if: >-
+          steps.issue.outputs.action == 'resend' ||
+          steps.issue.outputs.action == 'repair'
+        working-directory: work
+        run: |
+          DATE="${{ steps.gate.outputs.issue_date }}"
+          if [ -f "data/issues/$DATE-items.jsonl" ]; then
+            cp "data/issues/$DATE-items.jsonl" data/last_build_items.jsonl
+          fi
+          if [ -f "data/issues/$DATE-urls.txt" ]; then
+            cp "data/issues/$DATE-urls.txt" data/last_build_urls.txt
+          fi
+
+      - name: 记账（仅在确认发出后）
+        id: ledger
+        if: >-
+          inputs.test != true &&
+          (
+            (steps.issue.outputs.action == 'build' && steps.sent.outputs.sent == 'true') ||
+            steps.issue.outputs.action == 'resend' ||
+            steps.issue.outputs.action == 'repair'
+          )
+        working-directory: work
+        run: |
+          export KE_DATA_DIR="$PWD/data"
+          if [ "${{ steps.issue.outputs.action }}" = "build" ]; then
+            export KE_REQUIRE_RECORD_MARKER=1
+          fi
+          set -o pipefail
+          python3 "$GITHUB_WORKSPACE/scripts/ledger_after.py" 2>&1 | tee /tmp/ledger.out
+          python3 "$GITHUB_WORKSPACE/scripts/issue_store.py" mark-ledger \
+            --date "${{ steps.gate.outputs.issue_date }}" --ok \
+            --message "$(tail -c 1500 /tmp/ledger.out)"
+
+      - name: 记账失败落状态
+        if: failure() && steps.gate.outputs.run == 'true' && inputs.test != true
+        working-directory: work
+        run: |
+          KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/issue_store.py" mark-ledger \
+            --date "${{ steps.gate.outputs.issue_date }}" --message "ledger step failed" || true
+
       - name: 记录成功日期（供后续哨兵去重）
-        if: steps.gate.outputs.run == 'true' && inputs.test != true
+        if: >-
+          inputs.test != true &&
+          steps.ledger.outcome == 'success' &&
+          (steps.sent.outputs.sent == 'true' || steps.issue.outputs.action == 'resend' || steps.issue.outputs.action == 'repair')
         working-directory: work
         continue-on-error: true
         run: |
-          if grep -qE 'Sent "[^"]+[.](epub|mobi|azw3)"' deliver.log; then
-            mkdir -p logs
-            TZ=Asia/Shanghai date +%F > logs/last-success-date.txt
-            date +%s > logs/last-success-at.txt
-            if [ -n "${{ steps.gate.outputs.resend_fp }}" ]; then
-              echo "${{ steps.gate.outputs.resend_fp }}" > logs/last-resend.txt
-            fi
-            echo "已记录成功日期：$(cat logs/last-success-date.txt)"
-            git add -f logs/last-success-date.txt logs/last-success-at.txt
-            if [ -f logs/last-resend.txt ]; then git add -f logs/last-resend.txt; fi
-            git commit -m "gate: 记录成功 $(TZ=Asia/Shanghai date '+%F %H:%M')" || true
-            for i in 1 2 3; do
-              if git -c rebase.autoStash=true pull --rebase -q origin main && git push -q origin main; then
-                echo "成功日期已推送"; break
-              fi
-              echo "::warning::推送第 $i 次失败，3 秒后重试"; sleep 3
-            done
-          else
-            echo "本次没有产生发送记录，不写入成功日期"
+          mkdir -p logs
+          TZ=Asia/Shanghai date +%F > logs/last-success-date.txt
+          date +%s > logs/last-success-at.txt
+          if [ -n "${{ steps.gate.outputs.resend_fp }}" ]; then
+            echo "${{ steps.gate.outputs.resend_fp }}" > logs/last-resend.txt
           fi
+          git add -f logs/last-success-date.txt logs/last-success-at.txt data/issues
+          if [ -f logs/last-resend.txt ]; then git add -f logs/last-resend.txt; fi
+          git commit -m "gate: 记录成功 $(TZ=Asia/Shanghai date '+%F %H:%M')" || true
+          for i in 1 2 3; do
+            if git -c rebase.autoStash=true pull --rebase -q origin main && git push -q origin main; then
+              echo "成功日期与期号状态已推送"; break
+            fi
+            echo "::warning::成功状态推送第 $i 次失败，3 秒后重试"; sleep 3
+          done
 
       - name: 日志留痕（仅写回私有数据仓）
         if: always() && steps.gate.outputs.run == 'true'
@@ -257,33 +417,22 @@ jobs:
         run: |
           mkdir -p logs
           tail -c 30000 deliver.log > logs/last-deliver-tail.log 2>/dev/null || true
-          git add -f logs/last-deliver-tail.log
+          git add -f logs/last-deliver-tail.log data/issues data/delivery-receipt.json data/resend-saved-result.json 2>/dev/null || true
           git commit -m "log: 投递日志 $(date -u '+%F %T')" || true
           git -c rebase.autoStash=true pull --rebase -q origin main || true
           git push -q origin main || echo "::warning::日志留痕推送失败"
 
-      # 不增加 upload-artifact 步骤：::add-mask:: 只改变 Actions 实时显示流，
-      # 不会清洗 tee 落盘的 deliver.log。排障尾部由上一步写回私有数据仓。
-
-      - name: Permanent archive (GitHub Release)
-        if: steps.gate.outputs.run == 'true'
-        working-directory: work
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
-        run: |
-          TS=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)
-          FILES=$(ls data/books/*.epub data/books/*.eml 2>/dev/null || true)
-          if [ -z "$FILES" ]; then echo "没有可归档的文件"; exit 0; fi
-          gh release create "deliver-$TS" -R "$SYNC_REPO" --title "投递 $TS" \
-            --notes "自动归档：本次投递的 epub 成品与发信 eml 原件（$(date -u '+%F %T UTC')）" \
-            $FILES && echo "已归档 Release deliver-$TS" || echo "::warning::Release 归档失败（不影响投递）"
-
       - name: Heartbeat commit (keep scheduled workflow enabled)
-        if: steps.gate.outputs.run == 'true' && inputs.test != true
+        if: always() && steps.gate.outputs.run == 'true' && inputs.test != true
         working-directory: work
         run: |
           git add -A data logs
           git commit -m "chore: 投递快照 $(date -u '+%F %T')" || true
           git -c rebase.autoStash=true pull --rebase -q origin main || true
           git push -q origin main || echo "::warning::heartbeat push 失败（不影响已完成的投递）"
+
+      - name: 构建发送失败则让 Action 显式失败
+        if: always() && steps.issue.outputs.action == 'build' && steps.sent.outputs.sent != 'true'
+        run: |
+          echo "::error::本轮未确认发送成功；成品已按期号归档，后续哨兵将复用同一 EPUB 重试。"
+          exit 1
