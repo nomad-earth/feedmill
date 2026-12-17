@@ -137,15 +137,29 @@ def copy_manifest(date_text: str) -> tuple[str, str, int]:
 
 def cmd_prepare(args) -> int:
     date_text = args.date or today()
+    issue_file_existed = issue_path(date_text).exists()
     issue = load_issue(date_text)
     issue["mode"] = args.mode
 
     override = DATA / "window_override.json"
+    candidate_window = None
     if override.exists():
         try:
-            issue["window"] = json.loads(override.read_text(encoding="utf-8"))
+            candidate_window = json.loads(override.read_text(encoding="utf-8"))
         except Exception:
-            pass
+            candidate_window = None
+
+    # 同一逻辑日期的失败重试必须复用首次窗口。window_gate 会按当前时间重算，
+    # 若让它覆盖期号锁，晚些重试时窗口边界会向前漂移并漏掉前段候选。
+    locked_window = issue.get("window") if issue_file_existed else None
+    refresh_window = os.environ.get("KE_ISSUE_REFRESH_WINDOW", "") == "1"
+    if locked_window and not refresh_window:
+        issue["window"] = locked_window
+        override.write_text(
+            json.dumps(locked_window, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8")
+    elif candidate_window:
+        issue["window"] = candidate_window
     elif issue.get("window"):
         override.write_text(json.dumps(issue["window"], ensure_ascii=False, sort_keys=True),
                            encoding="utf-8")

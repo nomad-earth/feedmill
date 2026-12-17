@@ -75,6 +75,27 @@ class IssueStoreTest(unittest.TestCase):
         values = self.run_cli("prepare", "--date", date, "--mode", "resend")
         self.assertEqual(values["action"], "resend")
 
+    def test_retry_keeps_locked_window_against_time_drift(self):
+        date = "2026-12-19"
+        override = self.data / "window_override.json"
+        override.write_text(json.dumps({
+            "start": 100.0, "end": 200.0, "days": 1.0
+        }), encoding="utf-8")
+        self.run_cli("prepare", "--date", date, "--mode", "auto")
+
+        # A later sentinel recomputes the window from a newer wall clock.
+        override.write_text(json.dumps({
+            "start": 130.0, "end": 260.0, "days": 1.2
+        }), encoding="utf-8")
+        self.run_cli("prepare", "--date", date, "--mode", "auto")
+
+        issue = json.loads((self.data / "issues" / f"{date}.json").read_text())
+        self.assertEqual(issue["window"]["start"], 100.0)
+        self.assertEqual(issue["window"]["end"], 200.0)
+        locked = json.loads(override.read_text())
+        self.assertEqual(locked["start"], 100.0)
+        self.assertEqual(locked["end"], 200.0)
+
     def test_test_mode_does_not_require_existing_artifact(self):
         values = self.run_cli("prepare", "--date", "2026-12-18", "--mode", "test", "--test")
         self.assertEqual(values["action"], "build")
