@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       test:
-        description: 测试模式：照常出书发信，但不动账本、不推进窗口起点
+        description: 测试模式：仍会真实发信，但不记账、不推进窗口；不能替代确认补发
         type: boolean
         default: false
       window_days:
@@ -27,7 +27,7 @@ on:
         type: string
         default: ""
       confirm:
-        description: 当日已投递后仍要再发一封时，必须精确填 RESEND-YYYY-MM-DD
+        description: 当日已投递后仍要完整重建补发时，精确填 RESEND-YYYY-MM-DD
         type: string
         default: ""
 
@@ -99,11 +99,20 @@ jobs:
                   print("补发通道：窗口 %s 天（指纹 %s）" % (wf, fp))
                   raise SystemExit(0)
 
-          # 2) 当日去重
+          # 2) 当日去重；精确确认的补发按完整窗口重建，避免只取早上成功后的增量。
           confirm = os.environ.get("CONFIRM_INPUT", "").strip()
-          if last_success == today and confirm != "RESEND-" + today:
+          confirmed_resend = confirm == "RESEND-" + today
+          if last_success == today and not confirmed_resend:
               out("run", "false")
               print("今天已有一封发出（%s）→ 跳过" % last_success)
+              raise SystemExit(0)
+
+          if confirmed_resend:
+              wf = os.environ.get("WINDOW_INPUT", "").strip() or "1.0"
+              out("run", "true")
+              out("force_window", wf)
+              out("confirmed_resend", "true")
+              print("确认补发：按 %s 天完整重建；本轮不使用旧账本过滤，发出后正常记账" % wf)
               raise SystemExit(0)
 
           # 3) 未到投递时间
@@ -118,6 +127,7 @@ jobs:
         env:
           CONFIRM_INPUT: ${{ inputs.confirm }}
           TEST_INPUT: ${{ inputs.test }}
+          WINDOW_INPUT: ${{ inputs.window_days }}
 
       - name: 取工作副本（私有仓库）
         if: steps.gate.outputs.run == 'true'
@@ -139,7 +149,7 @@ jobs:
         working-directory: work
         run: |
           if [ -n "${{ steps.gate.outputs.force_window }}" ]; then
-            echo "补发窗口：${{ steps.gate.outputs.force_window }} 天，本次不读账本"
+            echo "补发窗口：${{ steps.gate.outputs.force_window }} 天；构建时不做旧 URL 过滤，发送成功后仍合并正式账本"
             echo "days=${{ steps.gate.outputs.force_window }}" >> "$GITHUB_OUTPUT"
             echo "ledger=/data/__force_window_no_ledger__.gz" >> "$GITHUB_OUTPUT"
           elif [ "${{ inputs.test }}" = "true" ]; then
@@ -154,6 +164,15 @@ jobs:
             KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/window_gate.py"
             echo "ledger=/data/sent_urls.json.gz" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: 投递前刷新 Reddit 预生成源
+        if: steps.gate.outputs.run == 'true'
+        working-directory: work
+        continue-on-error: true
+        env:
+          KE_REPO_ROOT: ${{ github.workspace }}/work
+          KE_FEED_DIR: ${{ github.workspace }}/work/feeds
+        run: python3 "$GITHUB_WORKSPACE/scripts/reddit_capture.py" || true
 
       - name: Pull KindleEar image
         if: steps.gate.outputs.run == 'true'
