@@ -472,6 +472,12 @@ LINUXDO_PAGE_SIZE = 20
 LINUXDO_PAGE_SLEEP = 0.35
 LINUXDO_FETCH_TIMEOUT = 30
 LINUXDO_JINA_FALLBACK = 1
+COCOLOOP_REPLY_MIN = 1
+COCOLOOP_REPLY_SHOW = 0
+COCOLOOP_REPLY_CHARS = 0
+COCOLOOP_REPLY_MAX = 80
+COCOLOOP_POST_BATCH = 20
+COCOLOOP_POST_REQUEST_SLEEP = 0.35
 _APPINN_TID = re.compile(r"/t/(?:topic/)?(\d+)")
 _APPINN_HINT = re.compile(r"#post_(\d+)")
 _APPINN_MARK = re.compile(r"<!--appinn:cnt=(\d+)-->")
@@ -766,6 +772,9 @@ def main():
         if name == "appinn_forum":
             archive = appinn_merge(archive)
             fetched = appinn_merge(fetched)
+        if name == "cocoloop_forum":
+            archive = cocoloop_merge(archive)
+            fetched = cocoloop_merge(fetched)
 
         merged = {}
         for it in archive:
@@ -932,6 +941,9 @@ def main():
         if name == "appinn_forum":
             if globals().get("appinn_enrich"):
                 appinn_enrich(kept)
+        if name == "cocoloop_forum":
+            if globals().get("cocoloop_enrich"):
+                cocoloop_enrich(kept)
         if name == "linuxdo_latest":
             if globals().get("linuxdo_enrich"):
                 linuxdo_enrich(kept)
