@@ -358,7 +358,7 @@ def parse_time(s):
     except Exception:
         pass
     # ISO 8601 (Atom 常见)
-    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S"):
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
             dt = datetime.strptime(s.replace("Z", "+0000") if fmt.endswith("%z") else s, fmt)
             if dt.tzinfo is None:
