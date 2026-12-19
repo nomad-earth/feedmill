@@ -12,7 +12,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from article_dedup import article_keys  # noqa: E402
+from article_dedup import article_keys, merge_source_watermarks  # noqa: E402
 
 DATA = os.environ.get('KE_DATA_DIR', 'data')
 MANIFEST = os.path.join(DATA, 'last_build_urls.txt')
@@ -20,12 +20,12 @@ ITEMS = os.path.join(DATA, 'last_build_items.jsonl')
 META = os.path.join(DATA, 'last_build_meta.json')
 LEDGER = os.path.join(DATA, 'sent_urls.json.gz')
 LAST = os.path.join(DATA, 'last_send.json')
-KEEP_HOURS = float(os.environ.get('KE_LEDGER_KEEP_HOURS', '168'))
+KEEP_HOURS = float(os.environ.get('KE_LEDGER_KEEP_HOURS', '720'))
 REQUIRE_MARKER = os.environ.get('KE_REQUIRE_RECORD_MARKER', '') == '1'
 
 
 def load_items():
-    """Return (raw_urls, dedup_keys, item_count)."""
+    """Return (raw_urls, dedup_keys, item_count, records)."""
     raw_urls = []
     records = []
 
@@ -73,7 +73,7 @@ def load_items():
                 date_value=rec.get('date', '')):
             add(key)
 
-    return raw_urls, keys, max(len(records), len(raw_urls))
+    return raw_urls, keys, max(len(records), len(raw_urls)), records
 
 
 def load_ledger():
@@ -96,10 +96,27 @@ def save_ledger(ledger):
     os.replace(tmp, LEDGER)
 
 
-def write_cursor(now):
-    with open(LAST, 'w', encoding='utf-8') as f:
-        json.dump({'epoch': now,
-                   'iso': datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M:%S')}, f)
+def load_cursor():
+    try:
+        with open(LAST, encoding='utf-8') as f:
+            cursor = json.load(f)
+        if isinstance(cursor, dict):
+            return cursor
+    except Exception:
+        pass
+    return {}
+
+
+def write_cursor(now, extra=None):
+    cursor = load_cursor()
+    cursor['epoch'] = now
+    cursor['iso'] = datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M:%S')
+    if isinstance(extra, dict):
+        cursor.update(extra)
+    tmp = LAST + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(cursor, f, ensure_ascii=False, sort_keys=True)
+    os.replace(tmp, LAST)
 
 
 def reset_manifests():
@@ -110,7 +127,7 @@ def reset_manifests():
             pass
 
 
-urls, keys, item_count = load_items()
+urls, keys, item_count, records = load_items()
 
 # 补丁锚点失效时不能把“没记到 URL”误判成“今天真的 0 篇”，否则窗口水位推进后会漏。
 marker_ok = False
@@ -141,9 +158,17 @@ for key in keys:
 cutoff = now - KEEP_HOURS * 3600
 ledger = {u: t for u, t in ledger.items() if not isinstance(t, (int, float)) or t >= cutoff}
 save_ledger(ledger)
-write_cursor(now)
+
+cursor = load_cursor()
+watermark_items = [{'url': u} for u in urls] + records
+watermarks = merge_source_watermarks(cursor.get('source_watermarks'), watermark_items, now)
+write_cursor(now, {'source_watermarks': watermarks})
 reset_manifests()
-print('账本：本次入书 %d 条、身份键 %d 个（新增 %d），账本共 %d 键，窗口起点记为 %s'
+wm_desc = ', '.join('%s=%s' % (src, state.get('last_sent_date'))
+                    for src, state in sorted(watermarks.items())
+                    if isinstance(state, dict) and state.get('last_sent_date'))
+print('账本：本次入书 %d 条、身份键 %d 个（新增 %d），账本共 %d 键，窗口起点记为 %s%s'
       % (item_count, len(keys), new, len(ledger),
-         datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M')))
+         datetime.datetime.fromtimestamp(now).strftime('%Y-%m-%d %H:%M'),
+         ('；源日期水位 ' + wm_desc) if wm_desc else ''))
 sys.exit(0)

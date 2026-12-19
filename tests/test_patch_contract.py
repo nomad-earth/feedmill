@@ -86,5 +86,59 @@ class PatchContractTest(unittest.TestCase):
                         os.environ[key] = value
 
 
+    def test_repowatch_watermark_filters_only_old_dates(self):
+        snippet = self.extract_populate_snippet()
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "last_send.json").write_text(json.dumps({
+                "source_watermarks": {
+                    "repowatch.top": {"last_sent_date": "2026-12-18"}
+                }
+            }), encoding="utf-8")
+
+            old_env = {k: os.environ.get(k) for k in
+                       ("KE_LEDGER_FILE", "KE_LEDGER_DIR", "KE_DEDUP_DIR")}
+            os.environ.update({
+                "KE_LEDGER_FILE": str(Path(d) / "missing-ledger.json.gz"),
+                "KE_LEDGER_DIR": d,
+                "KE_DEDUP_DIR": str(SCRIPTS),
+            })
+            try:
+                class Article:
+                    def __init__(self, url, title="Title"):
+                        self.url = url
+                        self.title = title
+                        self.date = None
+
+                class Feed:
+                    id = "custom:363"
+
+                    def __init__(self):
+                        self.articles = [
+                            Article("https://repowatch.top/reports/daily/2026-12-17"),
+                            Article("https://repowatch.top/reports/daily/2026-12-18"),
+                            Article("https://repowatch.top/reports/daily/2026-12-19"),
+                            Article("https://example.com/not-date-rolled"),
+                        ]
+
+                    def parse_article(self, item):
+                        pass
+
+                ns = {}
+                exec("def populate(self, entries, max_articles_per_feed):\n" + snippet, ns)
+                feed = Feed()
+                ns["populate"](feed, [], 10)
+
+                self.assertEqual([a.url for a in feed.articles], [
+                    "https://repowatch.top/reports/daily/2026-12-19",
+                    "https://example.com/not-date-rolled",
+                ])
+            finally:
+                for key, value in old_env.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

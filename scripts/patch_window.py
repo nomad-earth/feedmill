@@ -162,6 +162,35 @@ NEW_POPULATE = """        for item in entries:
         except Exception as _ke_le:
             print('KE ledger filter failed: %r' % (_ke_le,))
 
+        #PATCHED 源日期水位：只拦已成功发送日期之前的滚动日报；失败不推进水位，因此可补漏。
+        try:
+            import json as _ke_wm_json, os as _ke_wm_os
+            _ke_wm_dir = _ke_wm_os.environ.get('KE_LEDGER_DIR', '/data')
+            _ke_wm_cursor_p = _ke_wm_os.path.join(_ke_wm_dir, 'last_send.json')
+            _ke_force_ledger = '__force_window_no_ledger__' in _ke_wm_os.environ.get('KE_LEDGER_FILE', '')
+            if (not _ke_force_ledger and _ke_dedup is not None and
+                    _ke_wm_os.path.exists(_ke_wm_cursor_p)):
+                with open(_ke_wm_cursor_p, encoding='utf-8') as _ke_wm_f:
+                    _ke_wm_cursor = _ke_wm_json.load(_ke_wm_f)
+                _ke_wms = _ke_wm_cursor.get('source_watermarks') if isinstance(_ke_wm_cursor, dict) else None
+                if isinstance(_ke_wms, dict) and _ke_wms:
+                    _ke_wm_before = len(self.articles)
+
+                    def _ke_after_source_watermark(a):
+                        try:
+                            return _ke_dedup.source_watermark_allows(
+                                (getattr(a, 'url', '') or '').strip(),
+                                getattr(a, 'title', '') or '', _ke_wms)
+                        except Exception:
+                            return True
+
+                    self.articles = [a for a in self.articles if _ke_after_source_watermark(a)]
+                    if _ke_wm_before != len(self.articles):
+                        print('KE source watermark skipped %d article(s)' %
+                              (_ke_wm_before - len(self.articles)))
+        except Exception as _ke_wm_e:
+            print('KE source watermark filter failed: %r' % (_ke_wm_e,))
+
         #PATCHED 记录过滤后真正留在本 feed 的文章。JSONL 是主清单，URL txt 兼容旧脚本。
         try:
             import json as _ke_rj, os as _ke_ro, time as _ke_rt

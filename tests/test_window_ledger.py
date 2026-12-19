@@ -81,8 +81,8 @@ class LedgerTest(unittest.TestCase):
             self.assertEqual(Path(d, "last_build_urls.txt").read_text(), "")
 
             with gzip.open(Path(d) / "sent_urls.json.gz", "wt", encoding="utf-8") as f:
-                json.dump({"http://old/1": time.time() - 200 * 3600,
-                           "http://recent/1": time.time() - 48 * 3600}, f)
+                json.dump({"http://old/1": time.time() - 800 * 3600,
+                           "http://recent/1": time.time() - 200 * 3600}, f)
             Path(d, "last_build_urls.txt").write_text("http://new/1\n")
             run_script("ledger_after.py", d)
             with gzip.open(Path(d) / "sent_urls.json.gz", "rt", encoding="utf-8") as f:
@@ -103,6 +103,34 @@ class LedgerTest(unittest.TestCase):
             with gzip.open(Path(d) / "sent_urls.json.gz", "rt", encoding="utf-8") as f:
                 saved = json.load(f)
             self.assertTrue(any(k.startswith("fp1:") for k in saved))
+
+    def test_repowatch_date_watermark_advances_only_to_included_date(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "last_send.json").write_text(json.dumps({
+                "epoch": time.time() - 86400,
+                "source_watermarks": {
+                    "repowatch.top": {"last_sent_date": "2026-12-17"}
+                },
+                "kept": True,
+            }), encoding="utf-8")
+            Path(d, "last_build_items.jsonl").write_text("\n".join([
+                json.dumps({
+                    "url": "https://repowatch.top/reports/daily/2026-12-18",
+                    "title": "RepoWatch 2026-12-18",
+                    "source": "custom:363",
+                }),
+                json.dumps({
+                    "url": "https://repowatch.top/reports/daily/2026-12-19",
+                    "title": "RepoWatch 2026-12-19",
+                    "source": "custom:363",
+                }),
+            ]) + "\n", encoding="utf-8")
+            run_script("ledger_after.py", d)
+            cursor = json.loads(Path(d, "last_send.json").read_text(encoding="utf-8"))
+            self.assertTrue(cursor["kept"])
+            self.assertEqual(
+                cursor["source_watermarks"]["repowatch.top"]["last_sent_date"],
+                "2026-12-19")
 
     def test_empty_manifest_without_marker_advances_by_default(self):
         with tempfile.TemporaryDirectory() as d:

@@ -5,7 +5,15 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from article_dedup import article_keys, normalize_title, normalize_url, title_fingerprint
+from article_dedup import (
+    article_keys,
+    merge_source_watermarks,
+    normalize_title,
+    normalize_url,
+    source_report_identity,
+    source_watermark_allows,
+    title_fingerprint,
+)
 
 
 class ArticleDedupTest(unittest.TestCase):
@@ -42,6 +50,31 @@ class ArticleDedupTest(unittest.TestCase):
         self.assertTrue(any(k.startswith("url1:") for k in keys))
         self.assertTrue(any(k.startswith("fp1:") for k in keys))
         self.assertIn("https://a.test/p?utm_source=x", keys)
+
+    def test_repowatch_date_identity_and_watermark(self):
+        url = "https://repowatch.top/reports/daily/2026-12-18"
+        self.assertEqual(source_report_identity(url), ("repowatch.top", "2026-12-18"))
+        watermarks = {"repowatch.top": {"last_sent_date": "2026-12-18"}}
+        self.assertFalse(source_watermark_allows(url, watermarks=watermarks))
+        self.assertTrue(source_watermark_allows(
+            "https://repowatch.top/reports/daily/2026-12-19", watermarks=watermarks))
+        # Unknown sources and malformed state fail open.
+        self.assertTrue(source_watermark_allows("https://example.com/a", watermarks=watermarks))
+        self.assertTrue(source_watermark_allows(url, watermarks={}))
+
+    def test_watermark_merge_uses_max_included_report_date(self):
+        merged = merge_source_watermarks(
+            {"repowatch.top": {"last_sent_date": "2026-12-18", "updated_epoch": 1}},
+            [
+                {"url": "https://repowatch.top/reports/daily/2026-12-19"},
+                {"url": "https://repowatch.top/reports/daily/2026-12-18"},
+            ],
+            now=123,
+        )
+        self.assertEqual(merged["repowatch.top"], {
+            "last_sent_date": "2026-12-19",
+            "updated_epoch": 123,
+        })
 
 
 if __name__ == "__main__":

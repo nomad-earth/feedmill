@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -125,6 +126,78 @@ def title_fingerprint(source: object, title: str, date_value: object = None) -> 
     day = date_bucket(date_value)
     basis = "|".join(("v1", src, norm_title, day))
     return "fp1:" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
+
+
+REPORT_DATE_PATH_RE = re.compile(r"/reports/(?:daily|weekly|monthly)/(\d{4}-\d{2}-\d{2})(?:/|$)", re.I)
+
+
+def source_report_identity(url: str = "", title: str = "") -> tuple[str, str]:
+    """Return (source_key, report_date) for feeds whose real issue date is in URL.
+
+    RepoWatch items have no RSS pubDate, but each daily page has a stable URL like
+    ``/reports/daily/2026-12-18``.  The generic ledger already suppresses sent URLs;
+    this date identity lets a source-specific watermark survive ledger pruning.
+    Unknown sources return ``("", "")`` and callers must fail open.
+    """
+    raw = (url or "").strip()
+    if not raw.lower().startswith(("http://", "https://")):
+        return "", ""
+    try:
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        path = parts.path or ""
+    except Exception:
+        return "", ""
+
+    if host in {"repowatch.top", "www.repowatch.top"}:
+        m = REPORT_DATE_PATH_RE.search(path)
+        day = m.group(1) if m else date_bucket(path)
+        if day:
+            return "repowatch.top", day
+    return "", ""
+
+
+def source_watermark_allows(url: str = "", title: str = "",
+                            watermarks: object = None) -> bool:
+    """Filter one article against a source's last successfully sent report date.
+
+    Fail open for unknown sources, missing dates and malformed state: the ordinary
+    URL/fingerprint ledger remains the fallback and a parsing bug must not drop news.
+    """
+    source, day = source_report_identity(url, title)
+    if not source or not day or not isinstance(watermarks, dict):
+        return True
+    state = watermarks.get(source)
+    if not isinstance(state, dict):
+        return True
+    last = str(state.get("last_sent_date") or "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", last):
+        return True
+    return day > last
+
+
+def merge_source_watermarks(watermarks: object, items: list[dict],
+                            now: float | None = None) -> dict:
+    """Advance per-source report dates using articles actually put in a sent issue."""
+    result = dict(watermarks) if isinstance(watermarks, dict) else {}
+    timestamp = time.time() if now is None else now
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        source, day = source_report_identity(
+            str(item.get("url") or ""), str(item.get("title") or ""))
+        if not source or not day:
+            continue
+        current = result.get(source)
+        current_date = ""
+        if isinstance(current, dict):
+            current_date = str(current.get("last_sent_date") or "")
+        if day > current_date:
+            result[source] = {
+                "last_sent_date": day,
+                "updated_epoch": timestamp,
+            }
+    return result
 
 
 def article_keys(url: str = "", title: str = "", source: object = "",

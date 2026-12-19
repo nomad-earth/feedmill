@@ -17,6 +17,9 @@ KindleEar-compatible deployment.
 - **Dedup ledger** — records raw URLs, normalized URLs and conservative
   source/title/date fingerprints left after in-book filtering, so tracking parameters
   and transient source failures do not cause duplicates or permanent gaps.
+  Date-rolled sources such as RepoWatch additionally keep a per-source last-sent
+  report date in `last_send.json`; failed sends do not advance that watermark, so
+  missing days still present in the feed are caught up on the next successful issue.
 - **In-container patches** — small, fail-safe patches for upstream reader source trees
   (a KindleEar-style tree works out of the box)
   (article cap, TOC anchor + button, configurable window, cover handling). They edit
@@ -68,7 +71,7 @@ KE_DATA_DIR=./data python3 scripts/ledger_after.py
 Environment knobs: `KE_DATA_DIR` (where `last_send.json` / `sent_urls.json.gz` /
 `last_build_urls.txt` live, default `data`), `EBOOK_SAVE_DIR` (default `/data/books`),
 `KE_OVERLAP_HOURS` / `KE_MAX_WINDOW_HOURS` (default `12` / `168`),
-`KE_LEDGER_KEEP_HOURS` (default `168`), `KE_REQUIRE_RECORD_MARKER=1` (fail closed when
+`KE_LEDGER_KEEP_HOURS` (default `720`, i.e. 30 days), `KE_REQUIRE_RECORD_MARKER=1` (fail closed when
 the in-container article recorder did not run), and `KE_NOTES` (per-sentence annotation
 injection, off by default).
 
