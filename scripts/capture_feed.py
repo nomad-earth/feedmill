@@ -123,12 +123,26 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
 
 
 _RAW_CACHE = {}
+_RAW_ERR = {}
+
+# 同一轮里可以直接判定为“重试也不会变好”的 HTTP 状态。
+# 403/408/425/429/5xx 可能是风控、限流或临时故障，不进这个负缓存。
+_PERMANENT_HTTP_STATUS = frozenset({400, 401, 404, 410})
+
+
+def _is_permanent_http_error(exc):
+    return (isinstance(exc, urllib.error.HTTPError)
+            and exc.code in _PERMANENT_HTTP_STATUS)
 
 
 def http_get(url, timeout=30):
     if url in _RAW_CACHE:
         return _RAW_CACHE[url]
-    return _http_get(url, timeout)
+    if url in _RAW_ERR:
+        raise _RAW_ERR[url]
+    body = _http_get(url, timeout)
+    _RAW_CACHE[url] = body
+    return body
 
 # ---- 中国政府站取页：直连 + 两个境外中转兜底 ----
 # Actions 出口是海外 IP，部分政务站会直接封掉
@@ -166,8 +180,13 @@ def _cn_direct(url, timeout=30):
 
 
 def _cn_jina(url, timeout=45):
-    req = urllib.request.Request("https://r.jina.ai/" + url, headers=dict(CN_HEADERS,
-        **{"X-Return-Format": "html", "X-Timeout": "30"}))
+    # Jina 会拦假浏览器 UA；这里与 _jina_get 一样使用专用抓取标识。
+    req = urllib.request.Request("https://r.jina.ai/" + url, headers={
+        "User-Agent": "kindleear-feed-capture/1.0",
+        "Accept": "*/*",
+        "X-Return-Format": "html",
+        "X-Timeout": "30",
+    })
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", errors="ignore")
 
@@ -188,28 +207,37 @@ def _force_ipv4(on=True):
     不掐掉 IPv6，urllib 会先撞上 [Errno 101] Network is unreachable——有一次就是这么挂的。"""
     if on and not _IPV4_ON[0]:
         _ORIG_GAI[0] = socket.getaddrinfo
+
         def gai(host, port, family=0, type=0, proto=0, flags=0):
             return _ORIG_GAI[0](host, port, socket.AF_INET, type, proto, flags)
+
         socket.getaddrinfo = gai
         _IPV4_ON[0] = True
+    elif not on and _IPV4_ON[0]:
+        socket.getaddrinfo = _ORIG_GAI[0]
+        _ORIG_GAI[0] = None
+        _IPV4_ON[0] = False
 
 
 def http_get_cn(url, timeout=30):
     """政务站取页：直连 → jina → allorigins，任一成功即返回。"""
     errs = []
     _force_ipv4(True)
-    for tag, fn in (("直连", _cn_direct), ("jina", _cn_jina),
-                    ("allorigins", _cn_allorigins)):
-        try:
-            html = fn(url, timeout)
-            if html and len(html) > 1500 and "<a" in html:
-                if tag != "直连":
-                    print("      ↺ 取页通道回退：%s" % tag)
-                return html
-            errs.append("%s 内容过短(%d 字节)" % (tag, len(html or "")))
-        except Exception as e:
-            errs.append("%s %s" % (tag, str(e)[:70]))
-    raise RuntimeError("政务站取页失败：" + "；".join(errs))
+    try:
+        for tag, fn in (("直连", _cn_direct), ("jina", _cn_jina),
+                        ("allorigins", _cn_allorigins)):
+            try:
+                page = fn(url, timeout)
+                if page and len(page) > 1500 and "<a" in page:
+                    if tag != "直连":
+                        print("      ↺ 取页通道回退：%s" % tag)
+                    return page
+                errs.append("%s 内容过短(%d 字节)" % (tag, len(page or "")))
+            except Exception as e:
+                errs.append("%s %s" % (tag, str(e)[:70]))
+        raise RuntimeError("政务站取页失败：" + "；".join(errs))
+    finally:
+        _force_ipv4(False)
 
 
 # 被源站风控拦掉（403/405/429）时改用的完整浏览器请求头。
@@ -428,6 +456,11 @@ def sanitize_html_links(html):
     return _HREF_RE.sub(_sub, html)
 
 
+def xml_text(value):
+    """转义 XML 文本节点和属性值；标题/正文仍由 CDATA 通道处理。"""
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
 # ---- V2EX 评论注入 ----
 # V2EX 官方 RSS 只有「主题列表」，没有任何评论流（节点/用户/tab/index 全是首帖正文）；
 # API 2.0 的 topics/:id/replies 仅对 PRO 开放（匿名直接 401）；但 V1 老接口仍匿名可用：
@@ -528,29 +561,31 @@ _APPINN_A = re.compile(r'<a\s[^>]*?href="([^"]*)"[^>]*>([\s\S]*?)</a>', re.I)
 def write_archive(path, name, items):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     now = email.utils.format_datetime(datetime.now(timezone.utc))
+    site_url = os.environ.get("KE_FEED_SITE_URL") or "https://example.com/feeds"
+    atom_href = quote("feeds/%s.xml" % name, safe="/")
     parts = [
         '<?xml version="1.0" encoding="utf-8"?>',
         '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">',
         "<channel>",
-        "<title>%s · 24h 归档</title>" % name,
-        "<link>%s</link>" % (os.environ.get("KE_FEED_SITE_URL") or "https://example.com/feeds"),
+        "<title>%s · 24h 归档</title>" % xml_text(name),
+        "<link>%s</link>" % xml_text(site_url),
         "<description>由 feed-capture 每 2 小时采样并累积的去重归档，"
         "弥补源站 feed 只保留最近数十条的缺陷</description>",
         "<language>zh-cn</language>",
-        "<lastBuildDate>%s</lastBuildDate>" % now,
-        '<atom:link href="feeds/%s.xml" rel="self" type="application/rss+xml"/>' % name,
+        "<lastBuildDate>%s</lastBuildDate>" % xml_text(now),
+        '<atom:link href="%s" rel="self" type="application/rss+xml"/>' % atom_href,
     ]
     for it in items:
         parts.append("<item>")
         parts.append("<title>%s</title>" % cdata_escape(it.get("title") or ""))
         _link = sanitize_url(it.get("link") or "") or (it.get("link") or "")
-        parts.append("<link>%s</link>" % _link.replace("&", "&amp;"))
-        parts.append('<guid isPermaLink="true">%s</guid>'
-                     % _link.replace("&", "&amp;"))
+        xml_link = xml_text(_link)
+        parts.append("<link>%s</link>" % xml_link)
+        parts.append('<guid isPermaLink="true">%s</guid>' % xml_link)
         desc = sanitize_html_links(it.get("description") or "")
         parts.append("<description>%s</description>" % cdata_escape(desc))
         if it.get("pubDate"):
-            parts.append("<pubDate>%s</pubDate>" % it["pubDate"])
+            parts.append("<pubDate>%s</pubDate>" % xml_text(it["pubDate"]))
         parts.append("</item>")
     parts += ["</channel>", "</rss>", ""]
     with open(path, "w", encoding="utf-8") as f:
@@ -655,26 +690,43 @@ def main():
         if only:
             targets = [(n, c) for n, c in targets if n in only]
 
-        # 并发预取正文（串行 250 个源会把 10 分钟预算吃光）
+        # 并发预取正文（串行 250 个源会把 10 分钟预算吃光）。
+        # 政务专用通道不走通用预取：它需要 IPv4、中文请求头和多级中转，
+        # 通用 _http_get 的结果/异常不能代表正式抓取路径。
         import concurrent.futures as _cf
         urls = []
+        cn_urls = set()
         for _, cfg in targets:
-            urls += cfg.get("urls") or [cfg["url"]]
-        print("并发预取 %d 个 feed ..." % len(urls))
+            cfg_urls = cfg.get("urls") or [cfg["url"]]
+            for u in cfg_urls:
+                if cfg.get("cn_fetch"):
+                    cn_urls.add(u)
+                elif u not in urls:
+                    urls.append(u)
+        print("并发预取 %d 个普通 feed（跳过 %d 个政务专用通道）..."
+              % (len(urls), len(cn_urls)))
+
         def _pull(u):
             # 预取只给一次机会、超时压到 12 秒：2 小时一跑，失败下一轮自然补，
-            # 不能让一个死链占住线程 90 秒。
+            # 不能让一个死链占住线程 90 秒。是否负缓存由主线程按错误类型决定，
+            # 避免多个工作线程同时写全局缓存。
             try:
-                _RAW_CACHE[u] = _http_get(u, 12)
-                return u, None
+                return u, _http_get(u, 12), None
             except Exception as e:
-                return u, e
+                return u, None, e
+
         with _cf.ThreadPoolExecutor(max_workers=32) as ex:
             ok = 0
-            for u, err in ex.map(_pull, urls):
-                if not err:
+            permanent_fail = 0
+            for u, body, err in ex.map(_pull, urls):
+                if err is None:
+                    _RAW_CACHE[u] = body
                     ok += 1
-        print("预取完成：成功 %d / %d" % (ok, len(urls)))
+                elif _is_permanent_http_error(err):
+                    _RAW_ERR[u] = err
+                    permanent_fail += 1
+        print("预取完成：成功 %d / %d，确定性失败缓存 %d"
+              % (ok, len(urls), permanent_fail))
 
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=KEEP_HOURS)
@@ -705,7 +757,9 @@ def main():
                     break
                 except Exception as e:
                     err = e
-                    if attempt <= FAIL_RETRY:
+                    if _is_permanent_http_error(e):
+                        break
+                    if attempt < FAIL_RETRY:
                         time.sleep(3 * (attempt + 1))
             if got is None:
                 print("  ! 子源抓取失败（已有其它子源时照常继续）: %s %s" % (u, err))

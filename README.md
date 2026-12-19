@@ -100,7 +100,9 @@ MIT — see `LICENSE`. Upstream KindleEar is MIT; see `NOTICE`.
 
 `capture.yml` and `deliver.yml` execute **this repository's** scripts directly; the
 private data repository is only a data source, cloned into `work/` with a token from
-repository secrets (`SYNC_TOKEN`, `SYNC_REPO`).
+repository secrets (`SYNC_TOKEN`, `SYNC_REPO`). The delivery workflow supplies that
+token through an ephemeral Git credential helper; it is not embedded in the clone URL
+or written to `work/.git/config`.
 
 Data that never lives here: subscription list (`sources/registry.json`,
 `sources/registry.tsv`), per-pass source plans (`sources/capture-plan-*.txt`), archived

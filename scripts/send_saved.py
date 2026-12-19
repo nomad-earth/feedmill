@@ -155,7 +155,7 @@ def main(argv=None) -> int:
         return 0
 
     cfg = load_smtp_config(Path(args.db))
-    print("send_saved: %s:%s -> %s" % (cfg["host"], cfg["port"], cfg["to"]))
+    print("send_saved: %s:%s loaded" % (cfg["host"], cfg["port"]))
     client = smtplib.SMTP_SSL(host=cfg["host"], port=cfg["port"], timeout=120)
     sent = []
     try:

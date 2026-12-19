@@ -1005,19 +1005,22 @@ def _fix_message(msg):
             continue
         if not _is_epub(part):
             continue
+        original_name = part.get_filename() or "(no-name)"
+        safe_name = os.path.basename(original_name)
         payload = part.get_payload(decode=True) or b""
         if not payload:
             continue
         try:
             fixed, rep = fix_epub_bytes(payload)
         except Exception as e:
-            reports.append({"file": fn, "status": "error", "error": str(e)})
+            reports.append({"file": original_name, "status": "error", "error": str(e)})
             continue
-        rep["file"] = part.get_filename() or "(no-name)"
+        rep["file"] = original_name
         reports.append(rep)
         if fixed and fixed != payload:
             try:
-                with open(os.path.join(_SAVE_DIR, "orig-%s-%s" % (_stamp(), fn)), "wb") as fp:
+                backup_name = "orig-%s-%s" % (_stamp(), safe_name)
+                with open(os.path.join(_SAVE_DIR, backup_name), "wb") as fp:
                     fp.write(payload)
             except Exception:
                 pass
