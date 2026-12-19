@@ -164,7 +164,12 @@ jobs:
       - name: 取工作副本（私有仓库）
         if: steps.gate.outputs.run == 'true'
         run: |
-          git clone --quiet "https://x-access-token:${SYNC_TOKEN}@github.com/${SYNC_REPO}.git" work
+          # Token 只从环境变量交给临时 credential helper，不写进 clone URL，
+          # 也不会落进 work/.git/config；同一 job 后续 pull/push 仍可复用。
+          git config --global credential.helper '!f() {
+            printf "username=x-access-token\npassword=%s\n" "$SYNC_TOKEN";
+          }; f'
+          git clone --quiet "https://github.com/${SYNC_REPO}.git" work
           cd work
           git config user.name "kindleear-bot"
           git config user.email "bot@users.noreply.github.com"
