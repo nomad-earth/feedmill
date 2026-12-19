@@ -57,13 +57,29 @@ def stats(xml_text):
     return len(lens), sum(lens) / len(lens)
 
 
+LOCAL_FEED_RE = re.compile(
+    r"http://(?:127\.0\.0\.1|host\.docker\.internal):8123/(.+?)\.xml"
+    r"(?:[?#].*)?$"
+)
+
+
+def local_feed_path(url, feeds_dir=None):
+    """把本机归档服务 URL 映射到 feeds 目录；非本机归档或越界路径返回 None。"""
+    m = LOCAL_FEED_RE.match(url or "")
+    if not m:
+        return None
+    root = os.path.abspath(feeds_dir or FEEDS)
+    path = os.path.abspath(os.path.join(root, m.group(1) + ".xml"))
+    if os.path.commonpath((root, path)) != root:
+        return None
+    return path if os.path.isfile(path) else None
+
+
 def load(url, timeout=25):
-    m = re.match(r"http://127\.0\.0\.1:8123/(.*)\.xml", url)
-    if m:
-        p = os.path.join(FEEDS, m.group(1) + ".xml")
-        if not os.path.exists(p):
-            return None
-        return stats(open(p, encoding="utf-8").read())
+    local_path = local_feed_path(url)
+    if local_path:
+        with open(local_path, encoding="utf-8") as feed_file:
+            return stats(feed_file.read())
     req = urllib.request.Request(url, headers={"User-Agent": UA,
         "Accept": "application/rss+xml, application/xml, text/xml, */*"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
