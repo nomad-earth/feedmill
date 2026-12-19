@@ -23,6 +23,7 @@ import sys
 import json
 import time
 import smtplib
+import socket
 import zipfile
 import xml.etree.ElementTree as _ET
 from html import unescape as html_unescape
@@ -30,6 +31,32 @@ from html import unescape as html_unescape
 _SAVE_DIR = os.environ.get("EBOOK_SAVE_DIR") or "/data/books"
 _EPUB_EXT = (".epub",)
 _EBOOK_EXT = (".epub", ".mobi", ".azw3", ".pdf", ".txt")
+
+
+def install_local_archive_dns_fallback():
+    """host.docker.internal 无法解析时，回退到 host 网络模式下的本机回环地址。
+
+    能正常解析该主机名的环境（例如 Docker Desktop）完全走原逻辑；只有 DNS
+    明确失败且主机名精确匹配时才改写，避免影响其他域名。
+    """
+    if os.environ.get("KE_LOCAL_ARCHIVE_DNS_FALLBACK", "1") == "0":
+        return
+
+    original_getaddrinfo = socket.getaddrinfo
+    docker_host = "host.docker.internal"
+    loopback_host = "127.0.0.1"
+
+    def fallback_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        try:
+            return original_getaddrinfo(host, port, family, type, proto, flags)
+        except socket.gaierror:
+            if host != docker_host:
+                raise
+            return original_getaddrinfo(
+                loopback_host, port, family, type, proto, flags)
+
+    socket.getaddrinfo = fallback_getaddrinfo
+
 
 # ---------------------------------------------------------------- epub 归一化
 META_PROP_DROP = [
@@ -1219,6 +1246,8 @@ def _sendmail(self, from_addr, to_addrs, msg, *args, **kwargs):
 
 smtplib.SMTP.send_message = _send_message
 smtplib.SMTP.sendmail = _sendmail
+
+install_local_archive_dns_fallback()
 
 sys.stderr.write("[capture_sent] loaded, save_dir=%s, epub_fix=on\n" % _SAVE_DIR)
 sys.stderr.flush()
