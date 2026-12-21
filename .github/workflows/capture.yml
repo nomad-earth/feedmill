@@ -6,6 +6,7 @@ name: feed-capture
 
 on:
   schedule:
+    - cron: "5 * * * *"      # 小时档（只跑 capture-plan-hourly.txt 里的源）
     - cron: "17 */2 * * *"   # 轻量档，每 2 小时
     - cron: "47 */8 * * *"   # 全量档，每 8 小时（实际档位由状态文件决定）
   workflow_dispatch:
@@ -48,12 +49,32 @@ jobs:
         id: mode
         working-directory: work
         run: |
+          # 小时档由自己的 cron 触发，不参与「距上次全量多久」的判断
+          if [ "${{ github.event.schedule }}" = "5 * * * *" ]; then
+            echo "m=hourly" >> "$GITHUB_OUTPUT"
+            echo "档位：小时档（capture-plan-hourly.txt）"
+            exit 0
+          fi
           NOW=$(date +%s)
           LAST=$(cat data/capture-state.txt 2>/dev/null | tr -d '[:space:]')
           LAST=${LAST:-0}
           if [ "$LAST" = "0" ]; then GAP=9999; else GAP=$(( (NOW - LAST) / 60 )); fi
           echo "距上次全量：${GAP} 分钟"
           if [ "$GAP" -ge 480 ]; then echo "m=full" >> "$GITHUB_OUTPUT"; else echo "m=light" >> "$GITHUB_OUTPUT"; fi
+
+      - name: 小时档采样
+        if: steps.mode.outputs.m == 'hourly'
+        working-directory: work
+        env:
+          KE_FEED_DIR: ${{ github.workspace }}/work/feeds
+        run: |
+          PLAN=sources/capture-plan-hourly.txt
+          if [ -s "$PLAN" ]; then
+            python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --only "$(tr -d '\n' < "$PLAN")"
+          else
+            echo "::warning::私有仓缺 $PLAN，小时档空跑"
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/sources_log.py" || true
 
       - name: 轻量采样
         if: steps.mode.outputs.m == 'light'
@@ -98,6 +119,8 @@ jobs:
           fi
           if [ "${{ steps.mode.outputs.m }}" = "full" ]; then
             MSG="chore(feed): $(TZ=Asia/Shanghai date '+%F %H:%M') full pass"
+          elif [ "${{ steps.mode.outputs.m }}" = "hourly" ]; then
+            MSG="chore(feed): $(TZ=Asia/Shanghai date '+%F %H:%M') hourly pass"
           else
             MSG="chore(feed): $(TZ=Asia/Shanghai date '+%F %H:%M') light pass"
           fi
