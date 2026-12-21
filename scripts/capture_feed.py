@@ -1135,12 +1135,18 @@ def window_filter_all_feeds():
         with open(cfg, encoding="utf-8") as f:
             ov = json.load(f)
         start, end = float(ov["start"]), float(ov["end"])
-        # 安全阀：重发窗口只在生效当天有效，过期自动忽略，
-        # 避免忘了删文件导致之后的日常投递一直卡在这个旧区间。
-        # force=true 用于「补发历史区间」：这种窗口天然比 6 小时旧，必须放行。
-        if not ov.get("force") and time.time() > end + 6 * 3600:
-            print("override 已过期（end=%s），本次忽略" % end)
+        # 2026-12-21 修正：这个文件是投递流水线每期自己生成的「期窗口锁」
+        # （deliver.yml 第 196 行跑 window_gate.py 写入，第 219 行 git add -f 强制入库）。
+        # 抓取端若无差别消费它，等于每 2 小时把归档裁回「上一期投递窗口」，
+        # 白天抓到的新闻会被永久删掉（气象源 20 条被削成 1 条就是这因）。
+        # 所以只认「强制重发」：字段名以 window_gate 写出的 forced 为准，
+        # 兼容旧拼写 force；重发脚本也可以用 KE_WINDOW_FILTER=1 显式要求裁。
+        force = bool(ov.get("forced") or ov.get("force")) \
+            or os.environ.get("KE_WINDOW_FILTER", "") == "1"
+        if not force:
+            print("override 是日常期窗口锁（forced=false），本次不裁归档")
             return
+        # 强制重发：窗口可能比 6 小时旧（补发历史区间），放行，不做过期拦截。
     except Exception as e:
         print("! window_override 读取失败，跳过裁剪: %s" % e)
         return
