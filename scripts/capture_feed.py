@@ -354,6 +354,11 @@ def parse_items(xml_text, default_title="untitled"):
             d["link"] = d["guid"] or (it.get("{http://www.w3.org/1999/02/22-rdf-syntax-ns#}about") or "")
         if not d["title"]:
             d["title"] = default_title
+        # 音视频/播客条目只有 <enclosure>，没有正文文本：记下类型，归档时写占位 + 链接
+        for c in it:
+            if c.tag.split("}")[-1] == "enclosure":
+                d["enclosure"] = ("%s %s" % (c.get("type") or "", c.get("url") or "")).strip()
+                break
         out.append(d)
 
     # Atom
@@ -367,6 +372,10 @@ def parse_items(xml_text, default_title="untitled"):
                             or entry.findtext(ns + "summary") or "").strip()
         d["pubDate"] = (entry.findtext(ns + "updated")
                         or entry.findtext(ns + "published") or "").strip()
+        for le in entry.findall(ns + "link"):
+            if (le.get("rel") or "") == "enclosure":
+                d["enclosure"] = ("%s %s" % (le.get("type") or "", le.get("href") or "")).strip()
+                break
         if d["link"]:
             out.append(d)
     return out
@@ -600,6 +609,35 @@ _APPINN_A = re.compile(r'<a\s[^>]*?href="([^"]*)"[^>]*>([\s\S]*?)</a>', re.I)
 _TOXIC_RE = re.compile(r"onerror\s*=|eval\s*\(\s*atob|<script\b|javascript:", re.I)
 # 2026-12-21 虎嗅官方 feed 混进过一批占位稿（title=untitled + 几十字伪造正文）
 _PLACEHOLDER_TITLES = {"untitled", "(无标题)", "无标题", "null", "undefined"}
+# 多媒体条目（视频/图集/播客）没有可读正文，归档里写一条占位 + 原文链接，
+# 免得 Kindle 上翻到只剩一个标题的空白条目。判断只看可观测证据，不猜：
+#   1) enclosure 的 type 带 audio/video
+#   2) link 落在已知视频/播客站
+#   3) 原文描述里有图、剥图后正文为空 → 图集
+_MEDIA_HOST_RE = re.compile(
+    r"//(?:[\w-]+\.)?(bilibili\.com|b23\.tv|youtube\.com|youtu\.be|vimeo\.com|"
+    r"xiaoyuzhoufm\.com|spotify\.com|podcasts\.apple\.com|music\.163\.com|"
+    r"douyin\.com|tiktok\.com|instagram\.com)\b", re.I)
+_MEDIA_STUB_MIN = 20      # 剥图后正文少于这个字数，才考虑写占位
+
+
+def media_stub(it, orig_desc):
+    """给无正文的多媒体条目生成占位描述；非多媒体返回空串（保持标题兜底原样）。"""
+    link = (it.get("link") or "").strip()
+    enc = (it.get("enclosure") or "").lower()
+    kind = ""
+    if "audio" in enc:
+        kind = "音频节目"
+    elif "video" in enc or _MEDIA_HOST_RE.search(link):
+        kind = "视频"
+    elif orig_desc and _IMG_RE.search(orig_desc):
+        kind = "图集"
+    if not kind:
+        return ""
+    tag = {"音频节目": "［音频］", "视频": "［视频］", "图集": "［图集］"}[kind]
+    if link:
+        return "%s本条目是%s，本站不转正文。原文链接：%s" % (tag, kind, link)
+    return "%s本条目是%s，源未给出原文链接。" % (tag, kind)
 
 
 def clean_title(t):
@@ -660,7 +698,12 @@ def write_archive(path, name, items):
         xml_link = xml_text(_link)
         parts.append("<link>%s</link>" % xml_link)
         parts.append('<guid isPermaLink="true">%s</guid>' % xml_link)
-        desc = strip_images(sanitize_html_links(it.get("description") or ""))
+        orig_desc = it.get("description") or ""
+        desc = strip_images(sanitize_html_links(orig_desc))
+        if len(strip_tags(desc).strip()) < _MEDIA_STUB_MIN:
+            stub = media_stub(it, orig_desc)
+            if stub:
+                desc = stub
         parts.append("<description>%s</description>" % cdata_escape(desc))
         if it.get("pubDate"):
             parts.append("<pubDate>%s</pubDate>" % xml_text(it["pubDate"]))
@@ -975,7 +1018,8 @@ def main():
             # 2026-12-21 修：原来按 pubDate 字符串排序，RFC822 里星期/月是英文缩写，
             # 排出来是「Sun… / Mon…」的字母序而不是时间序，导致补正文的名额被随机老稿吃掉，
             # 真正缺正文的新稿一直轮不到（toodaylab 25 篇新稿就这样被卡住）。
-            _pool = sorted([x for x in _pmap.values() if (x.get("pubDate") or "")],
+            _pool = sorted([x for x in _pmap.values()
+                            if (x.get("pubDate") or "") and not x.get("enclosure")],
                            key=lambda x: parse_time(x.get("pubDate"))
                            or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
             for it in _pool:
