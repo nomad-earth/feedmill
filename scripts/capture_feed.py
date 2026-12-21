@@ -456,6 +456,45 @@ def sanitize_html_links(html):
     return _HREF_RE.sub(_sub, html)
 
 
+# ---- 2026-12-21 全局去图：用户口径「所有订阅源都不带图片，我不看图」----
+# 注意：正则必须「引号感知」，否则属性值里含 ">" 会把标签截断、把后面的 ]]> 吃掉，
+# 整条 CDATA 结构就坏了（dgtle 的 title 里有未闭合 <img>，踩过一次）。
+_NO_IMG = os.environ.get("KE_NO_IMAGES", "1") != "0"
+_IMG_ATTR = r"""(?:[^>"']|"[^"]*"|'[^']*')*"""
+_IMG_RE = re.compile(r"<img\b" + _IMG_ATTR + r">", re.I)
+_FIG_OPEN_RE = re.compile(r"</?figure\b" + _IMG_ATTR + r">", re.I)
+_PIC_RE = re.compile(r"</?picture\b" + _IMG_ATTR + r">", re.I)
+_SRC_RE = re.compile(r"<source\b" + _IMG_ATTR + r">", re.I)
+_IMG_PH_RE = re.compile(r"(［图］)(?:\s|&nbsp;)*(?:［图］)+")
+# 只动 <description> 的 CDATA 块：title/channel 一律不碰（标题里的图不影响 EPUB 排版）
+_DESC_CDATA_RE = re.compile(r"(<description><!\[CDATA\[)([\s\S]*?)(\]\]></description>)", re.I)
+_TITLE_CDATA_RE = re.compile(r"(<title><!\[CDATA\[)([\s\S]*?)(\]\]></title>)", re.I)
+
+
+def strip_images(html, placeholder="［图］"):
+    """在 feed 层切断图片：<img> 换成「［图］」，figure/picture/source 只删标签不删内容。
+
+    保守策略：绝不整块吞 <figure>…</figure>，避免图注里夹正文时被吃掉；
+    也绝不匹配未闭合的 <img>（宁留一个坏标签，也不破坏 CDATA 边界）。
+    KE_NO_IMAGES=0 可临时关掉（排查排版问题时用）。
+    """
+    if not html or not _NO_IMG:
+        return html
+    out = _PIC_RE.sub("", html)
+    out = _SRC_RE.sub("", out)
+    out = _FIG_OPEN_RE.sub("", out)
+    out = _IMG_RE.sub(placeholder, out)
+    return _IMG_PH_RE.sub(placeholder, out)
+
+
+def strip_images_feed(raw):
+    """整文件级去图：只处理 <description><![CDATA[…]]></description> 内部。"""
+    if not raw or not _NO_IMG:
+        return raw
+    return _DESC_CDATA_RE.sub(
+        lambda m: m.group(1) + strip_images(m.group(2)) + m.group(3), raw)
+
+
 def xml_text(value):
     """转义 XML 文本节点和属性值；标题/正文仍由 CDATA 通道处理。"""
     return html.escape(str(value if value is not None else ""), quote=True)
@@ -558,8 +597,47 @@ _APPINN_A = re.compile(r'<a\s[^>]*?href="([^"]*)"[^>]*>([\s\S]*?)</a>', re.I)
 
 
 
+_TOXIC_RE = re.compile(r"onerror\s*=|eval\s*\(\s*atob|<script\b|javascript:", re.I)
+# 2026-12-21 虎嗅官方 feed 混进过一批占位稿（title=untitled + 几十字伪造正文）
+_PLACEHOLDER_TITLES = {"untitled", "(无标题)", "无标题", "null", "undefined"}
+
+
+def clean_title(t):
+    """标题里夹 <img> 的一律切掉（dgtle 这类论坛源会把表情图塞进标题）。"""
+    t = (t or "").strip()
+    t = _IMG_RE.sub("", t)
+    pos = t.lower().find("<img")
+    if pos >= 0:
+        t = t[:pos].rstrip()
+    return t.strip()
+
+
+def _filter_items(items, name):
+    """拦掉疑似投毒/注入的条目（虎嗅官方 feed 出现过 onerror+eval(atob) 的 XSS 标题）。"""
+    kept, dropped = [], 0
+    for it in items:
+        raw_title = it.get("title") or ""
+        raw_desc = it.get("description") or ""
+        if _TOXIC_RE.search(raw_title) or _TOXIC_RE.search(raw_desc):
+            dropped += 1
+            continue
+        title = clean_title(raw_title)
+        if not title:
+            dropped += 1
+            continue
+        if title.lower() in _PLACEHOLDER_TITLES and len(strip_tags(raw_desc)) < 120:
+            dropped += 1
+            continue
+        it["title"] = title
+        kept.append(it)
+    if dropped:
+        print("[capture_feed] %s 剔除疑似注入/空标题条目 %d 条" % (name, dropped))
+    return kept
+
+
 def write_archive(path, name, items):
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    items = _filter_items(items, name)
     now = email.utils.format_datetime(datetime.now(timezone.utc))
     site_url = os.environ.get("KE_FEED_SITE_URL") or "https://example.com/feeds"
     atom_href = quote("feeds/%s.xml" % name, safe="/")
@@ -582,7 +660,7 @@ def write_archive(path, name, items):
         xml_link = xml_text(_link)
         parts.append("<link>%s</link>" % xml_link)
         parts.append('<guid isPermaLink="true">%s</guid>' % xml_link)
-        desc = sanitize_html_links(it.get("description") or "")
+        desc = strip_images(sanitize_html_links(it.get("description") or ""))
         parts.append("<description>%s</description>" % cdata_escape(desc))
         if it.get("pubDate"):
             parts.append("<pubDate>%s</pubDate>" % xml_text(it["pubDate"]))
@@ -1105,7 +1183,7 @@ def window_filter_all_feeds():
 
 
 def sanitize_all_feeds():
-    """兜底：把 OUT_DIR 里所有 feed 的 href 过一遍清洗，包括本次 --skip 的源。"""
+    """兜底：把 OUT_DIR 里所有 feed 的 href 与图片过一遍清洗，包括本次 --skip 的源。"""
     fixed = 0
     for fn in sorted(os.listdir(OUT_DIR)):
         if not fn.endswith(".xml"):
@@ -1116,13 +1194,16 @@ def sanitize_all_feeds():
                 raw = f.read()
         except Exception:
             continue
-        new = sanitize_html_links(raw)
+        new = strip_images_feed(sanitize_html_links(raw))
+        new = _TITLE_CDATA_RE.sub(
+            lambda m: m.group(1) + clean_title(m.group(2)) + m.group(3), new)
+        new = strip_images_feed(new)
         if new != raw:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(new)
             fixed += 1
-            print("  清洗链接：%s" % fn)
-    print("== URL 清洗完成，改动 %d 个 feed" % fixed)
+            print("  清洗链接/去图：%s" % fn)
+    print("== URL 清洗 / 去图完成，改动 %d 个 feed" % fixed)
     return fixed
 
 
