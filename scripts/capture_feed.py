@@ -135,12 +135,15 @@ def _is_permanent_http_error(exc):
             and exc.code in _PERMANENT_HTTP_STATUS)
 
 
-def http_get(url, timeout=30):
-    if url in _RAW_CACHE:
-        return _RAW_CACHE[url]
-    if url in _RAW_ERR:
-        raise _RAW_ERR[url]
-    body = _http_get(url, timeout)
+def http_get(url, timeout=30, force_jina=False):
+    # force_jina 的源不能被预取阶段记下的「确定性失败」拦住：那份缓存是直连结果，
+    # 而这次要走中转，两码事。
+    if not force_jina:
+        if url in _RAW_CACHE:
+            return _RAW_CACHE[url]
+        if url in _RAW_ERR:
+            raise _RAW_ERR[url]
+    body = _http_get(url, timeout, force_jina=force_jina)
     _RAW_CACHE[url] = body
     return body
 
@@ -286,7 +289,8 @@ def _jina_get(url, timeout=60):
             time.sleep(10)
 
 
-def _http_get(url, timeout=30):
+def _http_get(url, timeout=30, force_jina=False):
+    """force_jina=True：命中 403/URLError 时直接走 r.jina.ai 中转（配置里 jina_fallback 开的源）。"""
     req = urllib.request.Request(url, headers={
         "User-Agent": UA,
         "Accept": "application/rss+xml, application/xml, text/xml, */*",
@@ -304,11 +308,11 @@ def _http_get(url, timeout=30):
             with urllib.request.urlopen(req2, timeout=timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError:
-            if not _needs_jina(url):
+            if not (force_jina or _needs_jina(url)):
                 raise
             raw = _jina_get(url)
     except urllib.error.URLError:
-        if not _needs_jina(url):
+        if not (force_jina or _needs_jina(url)):
             raise
         raw = _jina_get(url)
     # 兼容 gb18030 编码的老站
@@ -872,7 +876,8 @@ def main():
             got = None
             for attempt in range(FAIL_RETRY + 1):
                 try:
-                    body = http_get_cn(u) if cfg.get("cn_fetch") else http_get(u)
+                    body = (http_get_cn(u) if cfg.get("cn_fetch")
+                            else http_get(u, force_jina=bool(cfg.get("jina_fallback"))))
                     got = run_parser(PAGE_PARSERS[parser], body, cfg) \
                     if (parser and PAGE_PARSERS.get(parser) and globals().get("run_parser")) else parse_items(body)
                     break
