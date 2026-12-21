@@ -959,13 +959,25 @@ def main():
         if _cfg0.get("body_fill") == "window_all":
             _bf2 = globals().get((_cfg0.get("body_fn") or "") + "_body")
             n = 0
+            # 先把归档里已有的长正文继承到本轮抓到的副本上：否则每轮都会把
+            # 名额重新花在同一批「刚抓到、description 只有列表摘要」的新稿上，
+            # 更早缺正文的条目永远轮不到（toodaylab 实测卡住 20 篇）。
+            for _it in fetched:
+                _old = merged.get(_it.get("link"))
+                if _old and len(re.sub(r'<[^>]+>', '', _old.get("description") or "")) \
+                        > len(re.sub(r'<[^>]+>', '', _it.get("description") or "")):
+                    _it["description"] = _old["description"]
             # 本轮新抓到的条目还没并进 merged，只遍历 merged 会漏补（新稿永远空正文）
             _pmap = {}
             for _it in list(fetched) + list(merged.values()):
                 if _it.get("link"):
                     _pmap.setdefault(_it["link"], _it)
+            # 2026-12-21 修：原来按 pubDate 字符串排序，RFC822 里星期/月是英文缩写，
+            # 排出来是「Sun… / Mon…」的字母序而不是时间序，导致补正文的名额被随机老稿吃掉，
+            # 真正缺正文的新稿一直轮不到（toodaylab 25 篇新稿就这样被卡住）。
             _pool = sorted([x for x in _pmap.values() if (x.get("pubDate") or "")],
-                           key=lambda x: x.get("pubDate") or "", reverse=True)
+                           key=lambda x: parse_time(x.get("pubDate"))
+                           or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
             for it in _pool:
                 if not it.get("link"):
                     continue
