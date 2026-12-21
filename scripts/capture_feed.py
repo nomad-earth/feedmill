@@ -26,6 +26,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import http.cookiejar
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -128,6 +129,12 @@ _RAW_ERR = {}
 # 同一轮里可以直接判定为“重试也不会变好”的 HTTP 状态。
 # 403/408/425/429/5xx 可能是风控、限流或临时故障，不进这个负缓存。
 _PERMANENT_HTTP_STATUS = frozenset({400, 401, 404, 410})
+
+# 站点级 cookie 会话：有些站（如极客公园）首访返回 403 + Set-Cookie，
+# 靠 cookie 握手放行；urllib 默认不存 cookie，所以退避重试也一直 403。
+# 用全局 CookieJar（按域名隔离）让重试自动带上首访拿到的 cookie。
+_COOKIE_JAR = http.cookiejar.CookieJar()
+_OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(_COOKIE_JAR))
 
 
 def _is_permanent_http_error(exc):
@@ -296,7 +303,7 @@ def _http_get(url, timeout=30, force_jina=False):
         "Accept": "application/rss+xml, application/xml, text/xml, */*",
     })
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             raw = r.read()
     except urllib.error.HTTPError as exc:
         if exc.code not in (403, 405, 406, 429):
@@ -305,7 +312,8 @@ def _http_get(url, timeout=30, force_jina=False):
         time.sleep(3 if exc.code == 429 else 1)
         req2 = urllib.request.Request(url, headers=BROWSER_HEADERS)
         try:
-            with urllib.request.urlopen(req2, timeout=timeout) as r:
+            # 走同一个 opener，自动带上首访种下的 cookie（极客公园这类握手墙靠它）
+            with _OPENER.open(req2, timeout=timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError:
             if not (force_jina or _needs_jina(url)):
@@ -1023,6 +1031,10 @@ def main():
             # 2026-12-21 修：原来按 pubDate 字符串排序，RFC822 里星期/月是英文缩写，
             # 排出来是「Sun… / Mon…」的字母序而不是时间序，导致补正文的名额被随机老稿吃掉，
             # 真正缺正文的新稿一直轮不到（toodaylab 25 篇新稿就这样被卡住）。
+            # 摘要型源（CSDN 这类）：RSS 的 description 是 14–255 字摘要，沿用
+            # 「≥200 字就当已有正文」会把长摘要稿永远挡在补正文门外（2026-12-21 CSDN 实测 6/20 被跳过）。
+            # body_always=true 时把「已有正文」判据抬到 600 字（该源摘要上限 255，全文最短 1383）。
+            _gate = int(_cfg0.get("body_gate") or (600 if _cfg0.get("body_always") else 200))
             _pool = sorted([x for x in _pmap.values()
                             if (x.get("pubDate") or "") and not x.get("enclosure")],
                            key=lambda x: parse_time(x.get("pubDate"))
@@ -1038,7 +1050,7 @@ def main():
                     d = d.replace(tzinfo=timezone.utc)
                 if d is not None and d < src_cutoff:
                     continue
-                if len(re.sub(r'<[^>]+>', '', it.get("description") or "")) >= 200:
+                if len(re.sub(r'<[^>]+>', '', it.get("description") or "")) >= _gate:
                     continue
                 if n >= 30:
                     break
