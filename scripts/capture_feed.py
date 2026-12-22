@@ -1232,10 +1232,15 @@ def main():
     try:
         import json as _json
         _st = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+               # 2026-12-22：北京时间日期，给成品断言校验「这份状态是不是本期的」。
+               # 只写 at（UTC）会在跨零点时判错，所以单独给 date。
+               "date": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d"),
                "ok": sorted(x["label"] for x in ok),
-               # 2026-12-22：把「窗口内 0 条」的源单独列出来，让成品断言能判
-               # 「该有【今日无新增】占位却没有」，不用再去 grep 日志文本。
-               "zero": sorted(x["label"] for x in ok if not x.get("items")),
+               # 2026-12-22：把「窗口内 0 条」和「抓取失败」的源一起列出来，让成品断言能判
+               # 「该有【今日无新增】占位却没有」。fail 必须算进去——12-20 联合早报那 17 条
+               # 占位正是解析失败造成的，只统计 ok 且 items==0 会漏掉这个真实场景。
+               "zero": sorted({x["label"] for x in ok if not x.get("items")} |
+                              {x["label"] for x in summary if not x["ok"]}),
                "fail": [{"label": x["label"], "err": x["err"]}
                         for x in summary if not x["ok"]]}
         with open(os.path.join(OUT_DIR, "_status.json"), "w", encoding="utf-8") as _f:

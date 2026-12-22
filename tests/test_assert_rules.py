@@ -4,8 +4,11 @@
 
 锁审计 §0-2（NCX 缺失 → Kindle 功能键目录空白）与 G-11（只留末册）。
 """
+import contextlib
+import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -222,6 +225,35 @@ class DateScopeTest(unittest.TestCase):
                                         "2026-12-22")
         self.assertEqual([os.path.basename(f) for f in files],
                          ["20261222-071547-每日资讯_第1册.epub"])
+
+    def test_files_txt_duplicates_are_deduped_by_content(self):
+        # 清单自己把两份副本都列进来时，也要按内容兜一次去重（3 册不能按 6 册查）
+        (self.data / "issues" / "2026-12-22-files.txt").write_text(
+            "20261222-071547-每日资讯_第1册.epub\n每日资讯_第1册.epub\n", encoding="utf-8")
+        make_epub(str(self.data / "books" / "每日资讯_第1册.epub"))
+        shutil.copyfile(str(self.data / "books" / "每日资讯_第1册.epub"),
+                        str(self.data / "books" / "20261222-071547-每日资讯_第1册.epub"))
+        files, notes = ar.select_files(str(self.data / "books"), str(self.data),
+                                       "2026-12-22")
+        self.assertEqual(len(files), 1)
+        self.assertTrue(any("重复成品" in n for n in notes), notes)
+
+    def test_stale_status_json_skips_d2(self):
+        # 状态文件是昨天的 → 不拿它判占位（否则抓取停一天就误报）
+        self._items("2026-12-22", ["真文章"])
+        (self.data / "epub-forensics.json").write_text(json.dumps(
+            {"day": "2026-12-22", "parts_total": 1,
+             "reports": [{"part_index": 1, "split_lang": "zh"}]}), encoding="utf-8")
+        st = Path(self.tmp.name, "status.json")
+        st.write_text(json.dumps({"date": "2026-12-21", "zero": ["a", "b"]}),
+                      encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ar.main(["--data-dir", str(self.data), "--date", "2026-12-22",
+                     "--status-json", str(st)])
+        out = buf.getvalue()
+        self.assertIn("跳过 D2", out)
+        self.assertNotIn("【今日无新增】", out)
 
     def test_dedupe_by_content_without_files_txt(self):
         make_epub(str(self.data / "books" / "每日资讯_第1册.epub"))

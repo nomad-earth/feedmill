@@ -210,6 +210,15 @@ def select_files(epub_dir, data_dir, date="", suffix=""):
     if not os.path.isdir(epub_dir):
         return [], notes
 
+    import hashlib
+
+    def _h(p):
+        try:
+            with open(p, "rb") as fp:
+                return hashlib.sha256(fp.read()).hexdigest()
+        except Exception:
+            return p
+
     files_txt = os.path.join(data_dir, "issues", "%s-files.txt" % date) if date else ""
     if files_txt and os.path.exists(files_txt):
         try:
@@ -228,9 +237,19 @@ def select_files(epub_dir, data_dir, date="", suffix=""):
                     files.append(p)
                 else:
                     notes.append("清单里的成品不在 %s：%s" % (epub_dir, w))
-            return files, notes
+            # 2026-12-22：清单本身也可能把同一册的两份副本都列进来（collect_books 与
+            # _save_message 各存一份）。清单分支同样按内容兜一次去重，别退化成 3 册按 6 册查。
+            seen, uniq = set(), []
+            for p in files:
+                h = _h(p)
+                if h in seen:
+                    notes.append("清单里内容相同的重复成品只查一份：%s"
+                                 % os.path.basename(p))
+                    continue
+                seen.add(h)
+                uniq.append(p)
+            return uniq, notes
 
-    import hashlib
     seen = {}
     for f in sorted(os.listdir(epub_dir)):
         if not f.lower().endswith(".epub") or suffix not in f:
@@ -288,7 +307,16 @@ def main(argv=None):
         try:
             with open(args.status_json, encoding="utf-8") as f:
                 st = json.load(f)
-            zero_sources = len(st.get("zero") or [])
+            # 2026-12-22：_status.json 每次抓取都覆盖（full/light/hourly 三档混写），
+            # 抓取若停过一天，读到的是旧数据 → 先校验日期，过期就不拿它判 D2。
+            st_date = st.get("date") or ""
+            if args.date and st_date and st_date != args.date:
+                print("::warning::assert: 状态文件是 %s 的，不是本期 %s → 跳过 D2"
+                      % (st_date, args.date))
+            else:
+                if not st_date:
+                    print("::warning::assert: 状态文件没有 date 字段（老版本），按本期处理")
+                zero_sources = len(st.get("zero") or [])
         except Exception as e:
             print("::warning::assert: 读不了 %s：%s" % (args.status_json, e))
 
