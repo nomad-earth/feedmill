@@ -18,7 +18,7 @@
 """
 import csv, json, os, sys, glob
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.environ.get("KE_REPO_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = os.path.join(ROOT, "sources")
 ERRORS, WARNS = [], []
 
