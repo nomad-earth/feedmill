@@ -1,23 +1,46 @@
 #!/usr/bin/env bash
-# 抓取引擎单向同步（2026-12-22 评审 1′ 第③项）
+# 抓取引擎漂移检查（2026-12-22 评审 1′ 第③项 · 修正版 v2）
 #
-# 铁律：抓取引擎的唯一真源是公开仓 feedmill/scripts/。
-# 私有仓 kindleear-rss-push/scripts/ 里的同名脚本只是搬运副本，一律不许手改。
-# 要改引擎，先改 feedmill，再跑本脚本把副本盖过去，最后重新生成 ENGINE_SHA256。
+# 为什么改版（2026-12-22 第三方审计 P0-1，已逐条实测确认）：
+#   原版声称「10 个脚本单向同步、两仓一致」，实测不成立：
+#   - capture_sent.py：私有 1850 行 / 公开 1253 行。私有独有 27 个函数，含
+#     _toc_polish / _toc_hierarchy / polish_bytes / translate / _split_zh /
+#     _declutter / load_day_map / collect_titles（目录打磨与翻译）；公开独有
+#     install_local_archive_dns_fallback。
+#   - 两仓 deliver.yml 各自把「本仓」的 capture_sent.py 挂进容器当 sitecustomize.py
+#     （私有 deliver.yml:182，公开 deliver.yml:275），另分别挂 notes_inject.py（私有）
+#     与 article_dedup.py（公开）。它们是两种投递实现，不是「一份真源 + 落后副本」。
+#   - patch_window / ledger_after / window_gate / auto_fulltext 也在两仓投递链上，
+#     且都分叉（ledger_after 私有 0 函数 vs 公开 7 函数，私有明显落后）。
+#   所以整份覆盖 = 直接改投递行为，可能删掉私有仓独有的排版/翻译能力。
 #
-# 历史背景：2026-12 两仓 16 个同名脚本里有 8 个发生分叉（capture_sent 差 600+ 行），
-# 线上跑公开仓、运维改私有仓，改完很久才发现没生效。本脚本即为堵这个洞。
+# 本版纪律（两类脚本分开管）：
+#   抓取侧（共用，允许一致）：capture_feed.py / check_sources.py / apply_sources.py /
+#                             reddit_capture.py / sources_log.py
+#   投递侧（分仓各自维护，禁止互相同步）：capture_sent.py / patch_window.py /
+#                             ledger_after.py / window_gate.py / auto_fulltext.py /
+#                             patch_*.py / notes_*.py / article_dedup.py
 #
 # 用法：
-#   ./scripts/sync-engine.sh /path/to/kindleear-rss-push
-#   FEEDMILL=/other/feedmill ./scripts/sync-engine.sh /path/to/private
+#   ./scripts/sync-engine.sh <私有仓根目录>           # 只打印漂移报告（默认，安全）
+#   ./scripts/sync-engine.sh <私有仓根目录> --apply   # 仅把抓取侧 5 个覆盖到私有仓
+#
+# 退出码：0 = 抓取侧无漂移；1 = 有漂移
 
 set -euo pipefail
 
 SRC="${FEEDMILL:-$(cd "$(dirname "$0")/.." && pwd)}"
-DST="${1:-}"
+DST=""
+APPLY=""
+for a in "$@"; do
+  case "$a" in
+    --apply) APPLY=1 ;;
+    -*) echo "未知参数 $a" >&2; exit 2 ;;
+    *) DST="$a" ;;
+  esac
+done
 if [ -z "$DST" ]; then
-  echo "用法: $0 <私有仓根目录>" >&2
+  echo "用法: $0 <私有仓根目录> [--apply]" >&2
   exit 2
 fi
 if [ ! -d "$DST/scripts" ]; then
@@ -25,30 +48,44 @@ if [ ! -d "$DST/scripts" ]; then
   exit 2
 fi
 
-# 9 个抓取引擎脚本 + 1 个台账检查器
-FILES=(
-  capture_feed.py
-  capture_sent.py
-  patch_window.py
-  ledger_after.py
-  window_gate.py
-  apply_sources.py
-  auto_fulltext.py
-  reddit_capture.py
-  sources_log.py
-  check_sources.py
-)
+SHARED=(capture_feed.py check_sources.py apply_sources.py reddit_capture.py sources_log.py)
+DELIVERY=(capture_sent.py patch_window.py ledger_after.py window_gate.py auto_fulltext.py)
 
-for f in "${FILES[@]}"; do
-  if [ ! -f "$SRC/scripts/$f" ]; then
-    echo "缺源文件 scripts/$f" >&2
-    exit 1
+drift=0
+echo "== 抓取侧（共用，允许一致）=="
+for f in "${SHARED[@]}"; do
+  s="$SRC/scripts/$f"; d="$DST/scripts/$f"
+  if [ ! -f "$s" ] || [ ! -f "$d" ]; then
+    echo "  MISSING $f"; drift=1; continue
   fi
-  install -m 644 "$SRC/scripts/$f" "$DST/scripts/$f"
-  echo "同步 $f"
+  if cmp -s "$s" "$d"; then
+    echo "  OK      $f"
+  else
+    drift=1
+    printf "  DRIFT   %-18s 公开 %s 行 / 私有 %s 行，差异 " "$f" "$(wc -l <"$s" | tr -d ' ')" "$(wc -l <"$d" | tr -d ' ')"
+    diff -u "$s" "$d" | grep -cE '^[+-][^+-]' || true
+    if [ -n "$APPLY" ]; then
+      install -m 644 "$s" "$d"
+      echo "          → 已按 --apply 覆盖"
+    fi
+  fi
 done
 
-# 重新生成哈希清单（路径统一取 scripts/xxx.py，与仓库相对路径一致）
-( cd "$SRC" && sha256sum "${FILES[@]/#/scripts/}" > ENGINE_SHA256 )
-echo "已重写 $SRC/ENGINE_SHA256"
-echo "完成。两仓请分别 commit & push。"
+echo "== 投递侧（分仓各自维护，禁止覆盖）=="
+for f in "${DELIVERY[@]}"; do
+  s="$SRC/scripts/$f"; d="$DST/scripts/$f"
+  if [ ! -f "$s" ] || [ ! -f "$d" ]; then echo "  MISSING $f"; continue; fi
+  if cmp -s "$s" "$d"; then
+    echo "  SAME    $f"
+  else
+    printf "  SPLIT   %-18s 公开 %s 行 / 私有 %s 行（各自挂进本仓投递容器，不得同步）\n" "$f" "$(wc -l <"$s" | tr -d ' ')" "$(wc -l <"$d" | tr -d ' ')"
+  fi
+done
+
+echo
+if [ -n "$APPLY" ]; then
+  ( cd "$SRC" && sha256sum "${SHARED[@]/#/scripts/}" > ENGINE_SHA256 )
+  echo "已重写 $SRC/ENGINE_SHA256（仅抓取侧 5 个）"
+fi
+if [ "$drift" -eq 0 ]; then echo "结论：抓取侧无漂移。"; else echo "结论：抓取侧存在漂移，见上。"; fi
+exit "$drift"
