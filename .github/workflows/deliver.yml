@@ -482,10 +482,13 @@ jobs:
 
       - name: 释放跨仓投递锁
         if: always() && steps.gate.outputs.run == 'true'
+        # 2026-12-22 验收 P1-B：锁在私有仓，必须用能写私有仓的 token 才能删
+        env:
+          LOCK_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           python3 "$GITHUB_WORKSPACE/scripts/inflight_lock.py" release \
             --repo "$SYNC_REPO" --issue-date "${{ steps.gate.outputs.issue_date }}" \
-            --run-id "${GITHUB_RUN_ID}" || true
+            --run-id "${GITHUB_RUN_ID}" || echo "::warning::释放锁失败（等待 TTL 自动过期）"
 
       - name: 构建发送失败则让 Action 显式失败
         if: always() && steps.issue.outputs.action == 'build' && steps.sent.outputs.sent != 'true'
