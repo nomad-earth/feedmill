@@ -3,6 +3,9 @@ name: feed-capture
 # 采集层：高频轮询公开 RSS，把「源站只留最近几十条」的窗口补宽，归档到私有数据仓库。
 # 与 deliver.yml 相同，代码只跑本仓库（scripts/），数据与清单全在私有仓 work/。
 # 轻量档/全量档要抓哪些源，来自私有仓的 sources/capture-plan-*.txt，不写在本文件里。
+#
+# 2026-12-22 评审 1′ 第③④项：新增「引擎哈希自检」与「台账一致性检查」两步。
+# 两步都只告警、不阻断抓取 —— 「一篇都不许漏」优先于「必须干净」。
 
 on:
   schedule:
@@ -40,6 +43,25 @@ jobs:
           git config user.name "sync-bot"
           git config user.email "bot@users.noreply.github.com"
           echo "数据副本就绪 HEAD=$(git rev-parse --short HEAD)"
+
+      - name: 引擎哈希自检（只告警，不阻断抓取）
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          if sha256sum -c ENGINE_SHA256 --quiet 2>/dev/null; then
+            echo "引擎哈希一致（10 个抓取脚本与 ENGINE_SHA256 匹配）"
+          else
+            echo "::warning::ENGINE_SHA256 与 scripts/ 不一致：引擎被手改却没重算哈希。改引擎请走 scripts/sync-engine.sh"
+            sha256sum -c ENGINE_SHA256 2>&1 | grep -v ": OK" | head -10 || true
+          fi
+
+      - name: 台账一致性检查（只告警，不阻断抓取）
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/check_sources.py" 2>&1 | tail -30 || true
+          if python3 "$GITHUB_WORKSPACE/scripts/check_sources.py" --strict >/dev/null 2>&1; then
+            echo "台账检查：无 error"
+          else
+            echo "::warning::台账存在 error，但本次照常抓取；请尽快修台账（python3 scripts/check_sources.py --strict 看明细）"
+          fi
 
       - name: 源信息打码（日志脱敏）
         working-directory: work
