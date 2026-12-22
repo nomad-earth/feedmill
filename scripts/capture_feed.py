@@ -815,33 +815,43 @@ _load_private_layers()
 _apply_status_gate()
 
 
-def merge_status_zero(old, today, zero_now):
-    """把本档的「零条/失败源」并进当天的累积集合，换日重置。
+def merge_status_state(old, today, pass_states):
+    """按源记录「今天最后一次观测到的状态」，恢复即出列；换日重置。
 
-    2026-12-22：`_status.json` 原来是覆盖写，full / light / hourly 三档共用一份。
-    投递 cron 每小时跑，读到的几乎总是最后一档（7~14 个源的轻量档）——16:48 全量档里
-    那 59 个失败源，20 分钟就被覆盖没了，12-20 联合早报那类事故照样看不见。
-    取并集后 D2 才真正代表「今天全天有哪些源一条都没出」。
+    2026-12-22 第四轮：`zero` 一开始取并集，能看见全天了，但**只增不减**——
+    凌晨超时、后面档位又抓成功的源会一直留在 `zero` 里；等阶段 2 占位上线、
+    断言转 `--rules error`，D2 就会按「zero>0 但 0 条占位」天天报红。
+    现在改成按源记最后一次：本档观测到就覆盖，没观测到就沿用上一次。
+
+    `pass_states`: {label: 本档是否有内容(ok 且 items>0)}。
+    返回 (今天的 zero 列表, 按源状态字典)。
     """
-    acc = set()
+    state = {}
     if isinstance(old, dict) and old.get("date") == today:
-        acc |= set(old.get("zero") or [])
-    acc |= set(zero_now or [])
-    return sorted(acc)
+        prev = old.get("source_state")
+        if isinstance(prev, dict):
+            state.update({k: v for k, v in prev.items() if v in ("ok", "zero")})
+        elif old.get("zero"):
+            # 老格式只有累积 zero 列表，无从判断谁后来恢复了 → 一律按 zero 起步，
+            # 下一档观测到就会掰回来。
+            state.update({k: "zero" for k in old["zero"]})
+    for label, has_items in (pass_states or {}).items():
+        state[label] = "ok" if has_items else "zero"
+    return sorted(k for k, v in state.items() if v == "zero"), state
 
 
 def write_status(out_dir, summary, now=None):
-    """把本档抓取结果落到 `_status.json`，`zero` 按日累积（同一天并集，换日重置）。
+    """把本档抓取结果落到 `_status.json`，`zero` 是「今天最后一次观测仍为 0 条」的源。
 
     2026-12-22：原来三档（full / light / hourly）覆盖写同一份文件，投递判定每小时读，
     读到的几乎总是最后一档小档——16:48 全量档那 59 个失败源 20 分钟后就没了。
-    `pass_now` 保留「这一档实际看到什么」，`zero` 才是当天的累积面。
+    `pass_now` 保留「这一档实际看到什么」，`zero` + `source_state` 是当天的累积面。
+    写盘走临时文件 + `os.replace`，避免并发档位读到半截 JSON。
     """
     import json as _json
     now = now or datetime.now(timezone.utc)
     today = now.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
-    zero_now = ({x["label"] for x in summary if x.get("ok") and not x.get("items")} |
-                {x["label"] for x in summary if not x["ok"]})
+    pass_states = {x["label"]: bool(x.get("ok") and x.get("items")) for x in summary}
     path = os.path.join(out_dir, "_status.json")
     old = {}
     try:
@@ -849,17 +859,21 @@ def write_status(out_dir, summary, now=None):
             old = _json.load(fp)
     except Exception:
         old = {}
+    zero, state = merge_status_state(old, today, pass_states)
     st = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
           # 2026-12-22：北京时间日期，给成品断言校验「这份状态是不是本期的」。
           # 只写 at（UTC）会在跨零点时判错，所以单独给 date。
           "date": today,
           "ok": sorted(x["label"] for x in summary if x.get("ok")),
-          "zero": merge_status_zero(old, today, zero_now),
-          "pass_now": sorted(zero_now),
+          "zero": zero,
+          "source_state": state,
+          "pass_now": sorted(k for k, v in pass_states.items() if not v),
           "fail": [{"label": x["label"], "err": x["err"]}
                    for x in summary if not x["ok"]]}
-    with open(path, "w", encoding="utf-8") as fp:
+    _tmp = path + ".tmp"
+    with open(_tmp, "w", encoding="utf-8") as fp:
         _json.dump(st, fp, ensure_ascii=False, indent=1)
+    os.replace(_tmp, path)
     return st
 
 
