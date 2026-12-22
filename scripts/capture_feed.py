@@ -34,7 +34,9 @@ from datetime import datetime, timedelta, timezone
 # ---- 配置 ----
 # 收录标准：一次抓取覆盖不到 22 小时的源（用 scripts/probe_feeds.py 体检得出）
 # cap = 单个源每天最多保留多少条，防止高流量源把 epub 撑爆
-SOURCES = {}      # 真实清单在私有数据仓的 sources/registry.json，见 _load_private_layers()
+SOURCES = {}      # 云端白名单（sources/registry.json）。注意：它不是唯一权威。
+                  # 唯一权威是 sources/registry.tsv 的 status 列，见 _apply_status_gate()。
+                  # json 只提供 url/cap/keep_hours 抓取参数，且必须服从 tsv 的 active/dropped/paused。
 
 KEEP_HOURS = 48        # 归档保留时长（比 24 小时窗口多留 24 小时，
                        # 防止某次采样失败时把当天内容提前剪掉）
@@ -756,7 +758,61 @@ def _load_private_layers():
             print("[capture_feed] 站点插件加载失败：%s (%s)" % (plug, exc))
     # 插件可补充导航噪声词（站点专属），必须在 exec 之后合并
     NAV_JUNK = tuple(NAV_JUNK) + tuple(globals().get("NAV_JUNK_EXTRA") or ())
+
+
+def _norm_id(k):
+    """把 id 归一化后比较：剥掉 custom:/rsshub:/anyfeeder: 等前缀，连字符统一为下划线。
+    历史原因同一源在不同文件里有两种写法（custom:shaanxi-zcjd vs shaanxi_zcjd），
+    直接字符串比较会产生大量假冲突（曾误判 12 条为"台账盲区"）。"""
+    return (k or "").split(":", 1)[-1].replace("-", "_").strip().lower()
+
+
+def _is_local_url(u):
+    """只在本机/容器内可达的地址。云端 Actions 一定解析不了。
+    2026-12-22 之前这里只判了 http://127.0.0.1，漏掉 localhost / host.docker.internal / 0.0.0.0，
+    导致写这些前缀的源在云端会白跑一遍再失败。"""
+    u = (u or "").strip().lower()
+    return u.startswith(("http://127.0.0.1", "http://localhost", "http://host.docker.internal",
+                         "http://0.0.0.0", "https://127.0.0.1", "https://localhost"))
+
+
+def _apply_status_gate():
+    """状态闸门：registry.tsv 的 status 是唯一权威，json 层必须服从。
+
+    修的是 2026-12-22 查出的真故障：fortune_magazine / huxiu / the_verge / navy_times /
+    iol_za / rollingstone / times_of_malta / qbitai / toodaylab 在台账里已 dropped，
+    但 registry.json 里还留着，默认档照抓照写 —— feeds 一直在更新。
+    也就是说"在台账里撤源"对默认档不生效。现在凡是台账标 dropped/paused 的，
+    一律从 json 层剔除，不再参与抓取；stats 会打印被剔除的名单，不允许静默。"""
+    global SOURCES, SITE_SOURCES
+    reg = os.path.join(REPO_ROOT, "sources", "registry.tsv")
+    seen = {}
+    if os.path.exists(reg):
+        import csv as _csv
+        with open(reg, encoding="utf-8") as fh:
+            for row in _csv.DictReader(fh, delimiter="\t"):
+                st = (row.get("status") or "").strip()
+                if st:
+                    seen.setdefault(_norm_id(row["id"]), set()).add(st)
+    # 只有「该 id 在台账里没有任何 active 行」才闸掉；同名多行里只要有一行是 active 就放行，
+    # 否则 huxiu（active + anyfeeder:huxiu dropped）这类会被误剔。
+    gate = {n: "dropped/paused" for n, ss in seen.items() if "active" not in ss}
+    removed = []
+    for name in list(SOURCES):
+        st = gate.get(_norm_id(name))
+        if st:
+            removed.append("%s(%s)" % (name, st)); SOURCES.pop(name)
+    for name in list(SITE_SOURCES):
+        st = gate.get(_norm_id(name))
+        if st:
+            removed.append("%s(%s)" % (name, st)); SITE_SOURCES.pop(name)
+    if removed:
+        print("[capture_feed] 状态闸门剔除 %d 个源（台账 dropped/paused，json 不许再顶着跑）：%s"
+              % (len(removed), ", ".join(removed)))
+
+
 _load_private_layers()
+_apply_status_gate()
 
 def main():
     # --only name1,name2  只跑指定源（本机抓被机房 IP 封禁的站点时用）
@@ -787,7 +843,7 @@ def main():
                 if row["id"] in have or row["id"].split(":", 1)[-1] in have:
                     continue
                 live = (row.get("live_feed") or "").strip()
-                if not live or live.startswith("http://127.0.0.1"):
+                if not live or _is_local_url(live):
                     continue
                 # 仅住宅 IP 可抓的源（机房 IP 会被整站拒绝）。
                 # 2026-12-13 复测：Substack/Medium 从 Actions 直连均为 200，
