@@ -70,7 +70,7 @@ jobs:
         run: |
           PLAN=sources/capture-plan-hourly.txt
           if [ -s "$PLAN" ]; then
-            python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --only "$(tr -d '\n' < "$PLAN")"
+            python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --only "$(tr '\n' ',' < "$PLAN" | sed 's/,$//')"
           else
             echo "::warning::私有仓缺 $PLAN，小时档空跑"
           fi
@@ -85,10 +85,10 @@ jobs:
           PLAN=sources/capture-plan-light.txt
           python3 "$GITHUB_WORKSPACE/scripts/reddit_capture.py" || true
           if [ -s "$PLAN" ]; then
-            python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --only "$(tr -d '\n' < "$PLAN")"
+            python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --only "$(tr '\n' ',' < "$PLAN" | sed 's/,$//')"
           else
             echo "::warning::私有仓缺 $PLAN，轻量档退化为全量"
-            python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --all-active --skip "$(cat sources/capture-skip.txt 2>/dev/null | tr -d '\n')"
+            python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --all-active --skip "$(tr '\n' ',' < sources/capture-skip.txt 2>/dev/null | sed 's/,$//')"
           fi
           python3 "$GITHUB_WORKSPACE/scripts/sources_log.py" || true
 
@@ -99,7 +99,7 @@ jobs:
           KE_FEED_DIR: ${{ github.workspace }}/work/feeds
         run: |
           python3 "$GITHUB_WORKSPACE/scripts/reddit_capture.py" || true
-          python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --all-active --skip "$(cat sources/capture-skip.txt 2>/dev/null | tr -d '\n')"
+          python3 "$GITHUB_WORKSPACE/scripts/capture_feed.py" --all-active --skip "$(tr '\n' ',' < sources/capture-skip.txt 2>/dev/null | sed 's/,$//')"
           python3 "$GITHUB_WORKSPACE/scripts/sources_log.py" || true
 
       - name: 提交归档（有变化才提交）
