@@ -8,7 +8,8 @@
 #     _declutter / load_day_map / collect_titles（目录打磨与翻译）；公开独有
 #     install_local_archive_dns_fallback。
 #   - 两仓 deliver.yml 各自把「本仓」的 capture_sent.py 挂进容器当 sitecustomize.py
-#     （私有 deliver.yml:182，公开 deliver.yml:275），另分别挂 notes_inject.py（私有）
+#     （各在「Deliver to Kindle」步骤的 capture_sent.py:/patch_site/sitecustomize.py 那一行；
+#      不写行号因为插步骤就漂——182/275 实际已变 228/293），另分别挂 notes_inject.py（私有）
 #     与 article_dedup.py（公开）。它们是两种投递实现，不是「一份真源 + 落后副本」。
 #   - patch_window / ledger_after / window_gate / auto_fulltext 也在两仓投递链上，
 #     且都分叉（ledger_after 私有 0 函数 vs 公开 7 函数，私有明显落后）。
