@@ -105,7 +105,7 @@ def check_epub(path):
     return out
 
 
-def check_evidence(data_dir, rules_level, expect_empty):
+def check_evidence(data_dir, rules_level, expect_empty, date=None, zero_sources=None):
     """取证 / 规则 / 数据三类。返回 [(code, level, msg)]。"""
     out = []
     fx_path = os.path.join(data_dir, "epub-forensics.json")
@@ -118,6 +118,17 @@ def check_evidence(data_dir, rules_level, expect_empty):
             out.append(("F0", "error", "epub-forensics.json 读不出来：%s" % e))
     else:
         out.append(("F0", "error", "没有 epub-forensics.json（取不到任何成品证据）"))
+
+    # 2026-12-22 修 P2：取证是仓内跟踪文件，checkout 会带上上一期；不校验 day
+    # 就会拿昨天的证据判今天（构造「上期 3/3 取证 + 本期无清单」能直接骗过 F1）。
+    if fx is not None and date:
+        fx_day = fx.get("day")
+        if not fx_day:
+            out.append(("F5", "warn", "取证没有 day 字段，无法确认是不是本期"))
+        elif str(fx_day) != str(date):
+            out.append(("F5", "error",
+                        "取证是 %s 期的，不是本期 %s（旧文件没被归档/没被覆盖）"
+                        % (fx_day, date)))
 
     reports = (fx or {}).get("reports") or []
     total = (fx or {}).get("parts_total")
@@ -143,30 +154,104 @@ def check_evidence(data_dir, rules_level, expect_empty):
                         "第 %s 册后处理报错：%s"
                         % (r.get("part_index", "?"), r.get("error"))))
 
-    items = os.path.join(data_dir, "issues")
+    # 2026-12-22 修 P1：原来扫 issues/ 下**所有** *-items.jsonl，是全部历史累计
+    # （实测 items=19751、占位=17），本期清单真 0 条也不会报 D1，D2 又被历史占位永久压住。
+    # 现在按 --date 只读本期那一份。
+    items_dir = os.path.join(data_dir, "issues")
+    if date:
+        targets = ["%s-items.jsonl" % date]
+    elif os.path.isdir(items_dir):
+        targets = [f for f in sorted(os.listdir(items_dir)) if f.endswith("-items.jsonl")]
+    else:
+        targets = []
     n_items, n_ph = 0, 0
-    if os.path.isdir(items):
-        for fn in sorted(os.listdir(items)):
-            if not fn.endswith("-items.jsonl"):
-                continue
-            try:
-                with open(os.path.join(items, fn), encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip():
-                            n_items += 1
-                            if "今日无新增" in line:
-                                n_ph += 1
-            except Exception:
-                pass
-    if n_items == 0:
-        out.append(("D1", "error", "本期入书清单为空（items.jsonl 0 条）"))
-    if expect_empty and n_ph == 0:
-        out.append(("D2", rules_level,
-                    "有 %d 个源窗口内 0 条，但清单里 0 条【今日无新增】占位" % expect_empty))
+    for fn in targets:
+        path = os.path.join(items_dir, fn)
+        if not os.path.exists(path):
+            if date:
+                out.append(("D1", "error", "没有本期入书清单 %s" % fn))
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        n_items += 1
+                        if "今日无新增" in line:
+                            n_ph += 1
+        except Exception as e:
+            out.append(("D1", "error", "读不了 %s：%s" % (fn, e)))
+    if n_items == 0 and not any(c == "D1" for c, _lv, _m in out):
+        out.append(("D1", "error",
+                    "本期入书清单是空的（%s 条）" % ("0" if date else "全部 0")))
 
-    print("[assert] items=%d 占位=%d 取证册数=%s/%s"
-          % (n_items, n_ph, len(reports), total))
+    zero = zero_sources if zero_sources is not None else expect_empty
+    if zero and n_ph == 0:
+        out.append(("D2", rules_level,
+                    "有 %d 个源窗口内 0 条，但本期清单里 0 条【今日无新增】占位" % zero))
+
+    print("[assert] date=%s items=%d 占位=%d 零条源=%s 取证册数=%s/%s"
+          % (date or "-", n_items, n_ph, zero or "-", len(reports), total))
     return out
+
+
+STAMP_RE = re.compile(r"^\d{8}-\d{6}-")
+
+
+def select_files(epub_dir, data_dir, date="", suffix=""):
+    """挑出「本期该查的成品」。返回 (files, notes)。
+
+    2026-12-22 修 P2：`data/books` 里同一册会出现两份——capture_sent 的 `_save_message`
+    存成 `<时间戳>-<原名>.epub`，`collect_books.sh` 又 `cp -n` 一份原名副本。
+    只排 orig- 会把 3 册按 6 册查，问题重复报两遍、「成品 N 册」也不对。
+    有 `issues/<date>-files.txt` 就以它为准（那是当期真实锁定清单）；
+    没有时退回目录扫描 + 按内容 sha256 去重，同名优先取不带时间戳的那份。
+    """
+    notes = []
+    if not os.path.isdir(epub_dir):
+        return [], notes
+
+    files_txt = os.path.join(data_dir, "issues", "%s-files.txt" % date) if date else ""
+    if files_txt and os.path.exists(files_txt):
+        try:
+            with open(files_txt, encoding="utf-8") as f:
+                wanted = [x.strip() for x in f if x.strip()]
+        except Exception as e:
+            notes.append("读不了 %s：%s（退回目录扫描）" % (files_txt, e))
+            wanted = []
+        wanted = [w for w in wanted
+                  if not os.path.basename(w).startswith("orig-") and suffix in w]
+        if wanted:
+            files = []
+            for w in wanted:
+                p = os.path.join(epub_dir, w)
+                if os.path.exists(p):
+                    files.append(p)
+                else:
+                    notes.append("清单里的成品不在 %s：%s" % (epub_dir, w))
+            return files, notes
+
+    import hashlib
+    seen = {}
+    for f in sorted(os.listdir(epub_dir)):
+        if not f.lower().endswith(".epub") or suffix not in f:
+            continue
+        if f.startswith("orig-"):
+            continue
+        p = os.path.join(epub_dir, f)
+        try:
+            with open(p, "rb") as fp:
+                h = hashlib.sha256(fp.read()).hexdigest()
+        except Exception:
+            h = p
+        stamped = bool(STAMP_RE.match(f))
+        if h not in seen:
+            seen[h] = (p, stamped)
+            continue
+        prev, prev_stamped = seen[h]
+        if not stamped and prev_stamped:
+            seen[h] = (p, False)          # 原名副本更好认，留它
+        notes.append("内容相同的重复成品只查一份：%s" % f)
+    return [v[0] for v in seen.values()], notes
 
 
 def main(argv=None):
@@ -176,15 +261,16 @@ def main(argv=None):
     ap.add_argument("--date", default="")
     ap.add_argument("--rules", choices=("warn", "error"), default="warn")
     ap.add_argument("--expect-empty", type=int, default=0)
+    ap.add_argument("--status-json", default="",
+                    help="capture_feed 的 _status.json；有它就按 zero 清单判占位（D2）")
     ap.add_argument("--suffix", default="", help="只查文件名含该串的成品")
     args = ap.parse_args(argv)
 
     epub_dir = args.epub_dir or os.path.join(args.data_dir, "books")
-    files = []
-    if os.path.isdir(epub_dir):
-        files = [os.path.join(epub_dir, f) for f in sorted(os.listdir(epub_dir))
-                 if f.lower().endswith(".epub") and args.suffix in f
-                 and not os.path.basename(f).startswith("orig-")]
+    files, notes = select_files(epub_dir, args.data_dir, args.date, args.suffix)
+    for n in notes:
+        print("::warning::assert: %s" % n)
+
     # 分册当天只查分册：母本是 KindleEar 自己产出的 OPF（本仓不控制它的 ncx 声明），
     # 天天拿它当红点会掩盖真正的分册问题。没有分册的日子才回落到查母本。
     parts = [p for p in files if "_第" in os.path.basename(p)]
@@ -197,11 +283,22 @@ def main(argv=None):
         print("::error::assert: %s 里没有成品 epub" % epub_dir)
         return 1
 
+    zero_sources = None
+    if args.status_json and os.path.exists(args.status_json):
+        try:
+            with open(args.status_json, encoding="utf-8") as f:
+                st = json.load(f)
+            zero_sources = len(st.get("zero") or [])
+        except Exception as e:
+            print("::warning::assert: 读不了 %s：%s" % (args.status_json, e))
+
     problems = []
     for p in files:
         for code, level, msg in check_epub(p):
             problems.append((code, level, os.path.basename(p), msg))
-    for code, level, msg in check_evidence(args.data_dir, args.rules, args.expect_empty):
+    for code, level, msg in check_evidence(args.data_dir, args.rules,
+                                           args.expect_empty, date=args.date,
+                                           zero_sources=zero_sources):
         problems.append((code, level, "-", msg))
 
     errors = [x for x in problems if x[1] == "error"]

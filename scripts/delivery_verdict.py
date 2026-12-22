@@ -44,12 +44,19 @@ def read_receipts(path):
 
 
 def judge(rows):
-    """返回 (ok, parts_sent, parts_total, reason)。"""
+    """返回 (ok, parts_sent, parts_total, reason)。
+
+    2026-12-22 修 P3：以**每册最后一条**回执为准，先失败后重试成功的册不该永久判失败
+    （当前单 run 内异常即 raise，暂时触发不到；以后加重试就必须这样判）。
+    """
     if not rows:
         return False, 0, 0, "没有回执（证据不全不等于通过）"
     total = max(int(r.get("parts_total") or 1) for r in rows)
-    sent = {int(r.get("part_index") or 1) for r in rows if not r.get("error")}
-    errors = [r for r in rows if r.get("error")]
+    latest = {}
+    for r in rows:
+        latest[int(r.get("part_index") or 1)] = r
+    sent = {i for i, r in latest.items() if not r.get("error")}
+    errors = [r for _i, r in sorted(latest.items()) if r.get("error")]
     if errors:
         first = errors[0]
         return (False, len(sent), total,
@@ -61,6 +68,7 @@ def judge(rows):
                 "缺第 %s 册（%d/%d）"
                 % (",".join(str(x) for x in missing), len(sent), total))
     return True, len(sent), total, "整批送达 %d/%d" % (len(sent), total)
+
 
 
 def legacy_log_hit(log_path):
@@ -86,18 +94,30 @@ def main(argv=None):
     ap.add_argument("--require", type=int, default=0,
                     help="期望册数（0=以回执里的 parts_total 为准）")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--require-receipt", action="store_true",
+                    help="没有 jsonl 回执直接判失败（拒绝退回日志判据；公开仓生产用这个）")
     args = ap.parse_args(argv)
 
     rows = read_receipts(os.path.join(args.data_dir, RECEIPT))
     if rows:
         ok, sent, total, reason = judge(rows)
         mode = "receipt"
+    elif args.require_receipt:
+        # 2026-12-22 修 P2：公开仓唯一会出现「一条回执都没有」的场景，恰恰是
+        # capture_sent 没加载成功——那种情况下 KindleEar 自己发母本、日志里有 Sent 行，
+        # 退回 grep 会把 C-1 的洞原样打开。所以生产必须 --require-receipt。
+        ok, sent, total = False, 0, 0
+        mode = "receipt-missing"
+        reason = "没有任何 jsonl 回执（capture_sent 可能没加载）→ 判定失败"
+        print("::error::" + reason)
     else:
         ok = legacy_log_hit(args.log)
         sent, total = (1 if ok else 0), 1
         mode = "legacy"
         reason = ("无 jsonl 回执，退回日志判据：" + ("命中" if ok else "未命中")
                   + "（过渡期，链路收敛后删除）")
+        print("::warning::delivery_verdict 走了 legacy 兜底：%s" % reason)
+
 
     if ok and args.require and total != args.require:
         ok = False

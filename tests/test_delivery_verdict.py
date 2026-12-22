@@ -50,6 +50,13 @@ class JudgeTest(unittest.TestCase):
     def test_single_part_ok(self):
         self.assertTrue(dv.judge([row(1, 1)])[0])
 
+    def test_later_success_overrides_earlier_error(self):
+        # 2026-12-22 修 P3：同一册先失败、重试成功 → 以最后一条为准
+        ok, sent, total, reason = dv.judge(
+            [row(1, 2, error="SMTPDataError: 451"), row(1, 2), row(2, 2)])
+        self.assertTrue(ok, reason)
+        self.assertEqual((sent, total), (2, 2))
+
 
 class CliTest(unittest.TestCase):
     def _run(self, data_dir, log_text=None, require=0):
@@ -84,6 +91,21 @@ class CliTest(unittest.TestCase):
     def test_no_evidence_fails(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self._run(d, "nothing here\n"), 1)
+
+    def test_require_receipt_rejects_legacy_fallback(self):
+        # 2026-12-22 修 P2：公开仓唯一「没有 jsonl」的场景就是 capture_sent 没加载成功，
+        # 那时日志里一定有母本的 Sent 行 → 不加这个开关，C-1 的洞会被 legacy 重新打开。
+        old = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "deliver.log").write_text('Sent "每日资讯.epub" (14.6 MB)\n',
+                                              encoding="utf-8")
+            os.chdir(d)
+            try:
+                os.environ.pop("GITHUB_OUTPUT", None)
+                self.assertEqual(dv.main(["--data-dir", d, "--log", "deliver.log",
+                                          "--require-receipt"]), 1)
+            finally:
+                os.chdir(old)
 
 
 if __name__ == "__main__":

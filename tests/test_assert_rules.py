@@ -152,5 +152,85 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(ar.main(["--data-dir", str(empty)]), 1)
 
 
+class DateScopeTest(unittest.TestCase):
+    """2026-12-22 复核 P1/P2：清单与取证都必须只认本期。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data = Path(self.tmp.name, "data")
+        (self.data / "books").mkdir(parents=True)
+        (self.data / "issues").mkdir()
+        make_epub(str(self.data / "books" / "20261222-071547-每日资讯_第1册.epub"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _items(self, date, titles):
+        p = self.data / "issues" / ("%s-items.jsonl" % date)
+        p.write_text("\n".join(json.dumps({"title": t}, ensure_ascii=False)
+                               for t in titles) + "\n", encoding="utf-8")
+
+    def test_old_items_do_not_count_for_today(self):
+        # 昨天 17 条占位，今天清单 0 条 → 必须报 D1，且不能因为历史占位把 D2 压住
+        self._items("2026-12-21", ["【今日无新增】x"] * 17)
+        self._items("2026-12-22", [])
+        (self.data / "epub-forensics.json").write_text(json.dumps(
+            {"day": "2026-12-22", "parts_total": 1,
+             "reports": [{"part_index": 1, "split_lang": "zh"}]}), encoding="utf-8")
+        res = ar.check_evidence(str(self.data), "warn", 0, date="2026-12-22")
+        codes = [c for c, _lv, _m in res]
+        self.assertIn("D1", codes)
+        # 历史占位不该被算进本期
+        self.assertNotIn("D2", codes)
+
+    def test_today_placeholders_satisfy_d2(self):
+        self._items("2026-12-22", ["【今日无新增】a", "【今日无新增】b"])
+        (self.data / "epub-forensics.json").write_text(json.dumps(
+            {"day": "2026-12-22", "parts_total": 1,
+             "reports": [{"part_index": 1, "split_lang": "zh"}]}), encoding="utf-8")
+        codes = [c for c, _lv, _m in ar.check_evidence(str(self.data), "warn", 2,
+                                                       date="2026-12-22")]
+        self.assertNotIn("D2", codes)
+
+    def test_forensics_from_yesterday_is_error(self):
+        self._items("2026-12-22", ["真文章"])
+        (self.data / "epub-forensics.json").write_text(json.dumps(
+            {"day": "2026-12-21", "parts_total": 3,
+             "reports": [{"part_index": i, "split_lang": "zh"} for i in (1, 2, 3)]}),
+            encoding="utf-8")
+        codes = [c for c, lv, _m in ar.check_evidence(str(self.data), "warn", 0,
+                                                      date="2026-12-22") if lv == "error"]
+        self.assertIn("F5", codes)
+
+    def test_status_json_zero_sources_feeds_d2(self):
+        self._items("2026-12-22", ["真文章"])
+        (self.data / "epub-forensics.json").write_text(json.dumps(
+            {"day": "2026-12-22", "parts_total": 1,
+             "reports": [{"part_index": 1, "split_lang": "zh"}]}), encoding="utf-8")
+        codes = [c for c, _lv, _m in ar.check_evidence(str(self.data), "warn", 0,
+                                                       date="2026-12-22",
+                                                       zero_sources=5)]
+        self.assertIn("D2", codes)
+
+    def test_files_txt_wins_over_duplicate_copies(self):
+        # 清单说只有 1 册；books 里还有一份 collect_books 拷来的原名副本
+        (self.data / "issues" / "2026-12-22-files.txt").write_text(
+            "20261222-071547-每日资讯_第1册.epub\norig-20261222-071500-每日资讯.epub\n",
+            encoding="utf-8")
+        make_epub(str(self.data / "books" / "每日资讯_第1册.epub"))
+        files, _notes = ar.select_files(str(self.data / "books"), str(self.data),
+                                        "2026-12-22")
+        self.assertEqual([os.path.basename(f) for f in files],
+                         ["20261222-071547-每日资讯_第1册.epub"])
+
+    def test_dedupe_by_content_without_files_txt(self):
+        make_epub(str(self.data / "books" / "每日资讯_第1册.epub"))
+        files, _notes = ar.select_files(str(self.data / "books"), str(self.data), "")
+        names = sorted(os.path.basename(f) for f in files)
+        # 时间戳副本与原名副本内容相同 → 只留一份
+        self.assertEqual(len(names), 1)
+        self.assertEqual(names[0], "每日资讯_第1册.epub")
+
+
 if __name__ == "__main__":
     unittest.main()

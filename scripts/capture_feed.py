@@ -1233,6 +1233,9 @@ def main():
         import json as _json
         _st = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                "ok": sorted(x["label"] for x in ok),
+               # 2026-12-22：把「窗口内 0 条」的源单独列出来，让成品断言能判
+               # 「该有【今日无新增】占位却没有」，不用再去 grep 日志文本。
+               "zero": sorted(x["label"] for x in ok if not x.get("items")),
                "fail": [{"label": x["label"], "err": x["err"]}
                         for x in summary if not x["ok"]]}
         with open(os.path.join(OUT_DIR, "_status.json"), "w", encoding="utf-8") as _f:
