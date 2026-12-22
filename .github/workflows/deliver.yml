@@ -2,6 +2,8 @@ name: kindle-daily-deliver
 
 # 公开仓只放通用执行代码；源清单、数据库、账本、期号状态和成品均在私有数据仓。
 # 同一逻辑日期使用 daily-YYYY-MM-DD Release 锁定 EPUB；失败重试优先原样重发。
+# 2026-12-22 审计 P0-2（方案 B）：投递前在私有数据仓抢 locks/inflight-<issue_date>.json
+# 跨仓互斥锁；抢不到就跳过，结束后 always() 释放。补发抢锁失败要显式报错，不静默跳过。
 
 on:
   schedule:
@@ -40,7 +42,7 @@ jobs:
       - name: 取本仓库代码（公开）
         uses: actions/checkout@v4
 
-      - name: 预检（今天是否已送达 / 是否有补发请求）
+      - name: 预检（今天是否已送达 / 是否有补发请求 / 抢跨仓投递锁）
         id: gate
         run: |
           python3 - <<'PY'
@@ -86,6 +88,39 @@ jobs:
           print("today=%s issue=%s hour=%s last_success=%s event=%s" %
                 (today, issue_date, hour, last_success, os.environ.get("GITHUB_EVENT_NAME")))
 
+          import sys as _sys
+          _sys.path.insert(0, os.path.join(os.environ.get("GITHUB_WORKSPACE", "."), "scripts"))
+          from inflight_lock import acquire as _lock_acquire
+
+          _RUN_ID = os.environ.get("GITHUB_RUN_ID", "local")
+          _REPO_NAME = os.environ.get("GITHUB_REPOSITORY", "?")
+
+          def go(mode, d, force_window="", lock=True, force_lock=False, strict=False):
+              """定稿出口：run=true 前先抢跨仓投递锁（test 不抢）。"""
+              if lock:
+                  code, msg = _lock_acquire(repo, token, d, _RUN_ID, _REPO_NAME, 150,
+                                            check_success=not force_lock, force=force_lock)
+                  print(msg)
+                  if code == 3:
+                      out("run", "false")
+                      out("issue_date", d)
+                      return
+                  if code == 2:
+                      if strict:
+                          print("::error::补发请求遇到跨仓锁被占用，本次未执行；请稍后重试")
+                          raise SystemExit(1)
+                      out("run", "false")
+                      out("issue_date", d)
+                      return
+                  if code != 0:
+                      print("::error::跨仓锁获取失败 → 停止投递（避免双发）")
+                      raise SystemExit(1)
+              out("run", "true")
+              out("mode", mode)
+              out("issue_date", d)
+              if force_window:
+                  out("force_window", force_window)
+
           if resend:
               fp = hashlib.sha1(resend.encode("utf-8")).hexdigest()[:12]
               if fp != last_fp:
@@ -97,20 +132,14 @@ jobs:
                           break
                       except Exception:
                           continue
-                  out("run", "true")
-                  out("mode", "resend")
-                  out("issue_date", today)
-                  out("force_window", wf)
                   out("resend_fp", fp)
+                  go("resend", today, wf, strict=True, force_lock=True)
                   print("补发通道：窗口 %s 天（指纹 %s）；优先复用锁定成品" % (wf, fp))
                   raise SystemExit(0)
 
           if m:
               wf = window_input or "1.0"
-              out("run", "true")
-              out("mode", "resend")
-              out("issue_date", issue_date)
-              out("force_window", wf)
+              go("resend", issue_date, wf, strict=True, force_lock=True)
               print("确认补发 %s：优先原样重发 Release 成品；无成品时按 %s 天重建" % (issue_date, wf))
               raise SystemExit(0)
 
@@ -121,26 +150,17 @@ jobs:
               raise SystemExit(0)
 
           if force and last_success == today:
-              out("run", "true")
-              out("mode", "resend")
-              out("issue_date", today)
-              out("force_window", window_input or "")
+              go("resend", today, window_input or "", strict=True, force_lock=True)
               print("手动 force：复用或补发当前锁定一期")
               raise SystemExit(0)
 
           if test:
-              out("run", "true")
-              out("mode", "test")
-              out("issue_date", today)
-              out("force_window", "1.0")
-              print("测试模式：固定 24 小时，不写正式状态")
+              go("test", today, "1.0", lock=False)
+              print("测试模式：固定 24 小时，不写正式状态，也不抢跨仓锁")
               raise SystemExit(0)
 
           if window_input:
-              out("run", "true")
-              out("mode", "manual")
-              out("issue_date", today)
-              out("force_window", window_input)
+              go("manual", today, window_input)
               print("手动窗口：%s 天" % window_input)
               raise SystemExit(0)
 
@@ -150,9 +170,7 @@ jobs:
               print("未到投递时间（北京 %d 点 < 6 点）→ 跳过" % hour)
               raise SystemExit(0)
 
-          out("run", "true")
-          out("mode", "auto")
-          out("issue_date", today)
+          go("auto", today)
           print("今天尚未确认送达 → 执行投递")
           PY
         env:
@@ -461,6 +479,13 @@ jobs:
           git commit -m "chore: 投递快照 $(date -u '+%F %T')" || true
           git -c rebase.autoStash=true pull --rebase -q origin main || true
           git push -q origin main || echo "::warning::heartbeat push 失败（不影响已完成的投递）"
+
+      - name: 释放跨仓投递锁
+        if: always() && steps.gate.outputs.run == 'true'
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/inflight_lock.py" release \
+            --repo "$SYNC_REPO" --issue-date "${{ steps.gate.outputs.issue_date }}" \
+            --run-id "${GITHUB_RUN_ID}" || true
 
       - name: 构建发送失败则让 Action 显式失败
         if: always() && steps.issue.outputs.action == 'build' && steps.sent.outputs.sent != 'true'
