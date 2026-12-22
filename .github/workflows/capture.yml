@@ -62,7 +62,7 @@ jobs:
           else
             echo "::warning::私有仓抓取副本存在漂移（只告警，照常抓取）:"
             sha256sum -c "$GITHUB_WORKSPACE/ENGINE_SHA256" 2>&1 | grep FAILED | head -10 || true
-            echo "  处理：在 feedmill 仓跑 scripts/sync-engine.sh <私有仓目录> --apply"
+            echo "  处理：跑 feedmill 的 scripts/sync-engine.sh <私有仓目录> --apply（只覆盖抓取侧 5 个，投递侧永不覆盖）"
           fi
 
       - name: 台账一致性检查（只告警，不阻断抓取）
