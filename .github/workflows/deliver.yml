@@ -288,7 +288,14 @@ jobs:
             ls -1 data/receipt-archive/*.jsonl 2>/dev/null | sort | head -n -60 | xargs -r rm -f || true
           fi
           rm -f data/delivery-receipt.json
-          echo "本期回执已重置"
+          # 2026-12-22 复核 P2：取证也是仓内跟踪文件，checkout 会带上上一期；
+          # 不挪走，断言的 F1 会拿昨天的 3/3 判今天。与回执一起归档。
+          if [ -f data/epub-forensics.json ]; then
+            mkdir -p data/forensics-archive
+            mv data/epub-forensics.json "data/forensics-archive/$(date -u +%Y%m%dT%H%M%SZ).json"
+            ls -1 data/forensics-archive/*.json 2>/dev/null | sort | head -n -60 | xargs -r rm -f || true
+          fi
+          echo "本期回执/取证已重置"
 
       - name: Deliver to Kindle
         id: deliver
@@ -323,7 +330,7 @@ jobs:
         continue-on-error: true
         run: |
           python3 "$GITHUB_WORKSPACE/scripts/delivery_verdict.py" \
-            --data-dir "$PWD/data" --log deliver.log
+            --data-dir "$PWD/data" --log deliver.log --require-receipt
           echo "--- 本期回执 ---"
           cat data/delivery-receipt.jsonl 2>/dev/null || echo "（无 jsonl 回执）"
 
@@ -351,6 +358,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/scripts/assert_rules.py" \
             --data-dir "$PWD/data" \
             --date "${{ steps.gate.outputs.issue_date }}" \
+            --status-json "$PWD/feeds/_status.json" \
             --rules warn
 
       - name: 上传不可变成品 Release
@@ -495,7 +503,7 @@ jobs:
         run: |
           mkdir -p logs
           tail -c 30000 deliver.log > logs/last-deliver-tail.log 2>/dev/null || true
-          git add -f logs/last-deliver-tail.log data/issues data/delivery-receipt.json data/delivery-receipt.jsonl data/receipt-archive data/resend-saved-result.json 2>/dev/null || true
+          git add -f logs/last-deliver-tail.log data/issues data/delivery-receipt.json data/delivery-receipt.jsonl data/receipt-archive data/forensics-archive data/resend-saved-result.json 2>/dev/null || true
           git commit -m "log: 投递日志 $(date -u '+%F %T')" || true
           git -c rebase.autoStash=true pull --rebase -q origin main || true
           git push -q origin main || echo "::warning::日志留痕推送失败"
