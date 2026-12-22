@@ -276,6 +276,20 @@ jobs:
         working-directory: work
         run: KINDLEEAR_DB="$PWD/data/kindleear.db" KINDLEEAR_FEEDS="$PWD/feeds" python3 "$GITHUB_WORKSPACE/scripts/auto_fulltext.py" 2>&1 | tee /tmp/auto_fulltext.log
 
+      - name: 归档上期回执（本期回执从零开始）
+        # 2026-12-22 审计 C-1：判定改成看逐封回执，就必须保证回执文件里只有本 run 的记录，
+        # 否则上一期的 3/3 会让本期的 1/3 蒙混过关。旧文件按 run 时间戳留档，保留最近 60 份。
+        if: steps.issue.outputs.action == 'build'
+        working-directory: work
+        run: |
+          if [ -f data/delivery-receipt.jsonl ]; then
+            mkdir -p data/receipt-archive
+            mv data/delivery-receipt.jsonl "data/receipt-archive/$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+            ls -1 data/receipt-archive/*.jsonl 2>/dev/null | sort | head -n -60 | xargs -r rm -f || true
+          fi
+          rm -f data/delivery-receipt.json
+          echo "本期回执已重置"
+
       - name: Deliver to Kindle
         id: deliver
         if: steps.issue.outputs.action == 'build'
@@ -299,18 +313,19 @@ jobs:
             -e KE_DEDUP_DIR=/patch_site \
             --entrypoint sh kindleear/kindleear:latest -c "mkdir -p /data/books && python3 /patch_cover.py && python3 /patch_cap.py && python3 /patch_title.py && python3 /patch_toc.py && python3 /patch_window.py && python main.py deliver now; sh /collect_books.sh" 2>&1 | tee deliver.log
 
-      - name: 判定 SMTP 是否收下
+      - name: 判定 SMTP 是否收下（逐封回执）
+        # 2026-12-22 审计 C-1：日志里那行 Sent "每日资讯.epub" 是母本的，分册后 3 封信
+        # 不产生这行 → grep 在结构上分不出「3 册成 1 册」和「全成」。改看 delivery-receipt.jsonl：
+        # 每册都必须有回执、且无 error，才算整批送达。
         id: sent
         if: always() && steps.issue.outputs.action == 'build'
         working-directory: work
+        continue-on-error: true
         run: |
-          if [ -f deliver.log ] && grep -qE 'Sent "[^"]+[.](epub|mobi|azw3)"' deliver.log; then
-            echo "sent=true" >> "$GITHUB_OUTPUT"
-            echo "日志存在 Sent 记录"
-          else
-            echo "sent=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::未发现成功发送记录"
-          fi
+          python3 "$GITHUB_WORKSPACE/scripts/delivery_verdict.py" \
+            --data-dir "$PWD/data" --log deliver.log
+          echo "--- 本期回执 ---"
+          cat data/delivery-receipt.jsonl 2>/dev/null || echo "（无 jsonl 回执）"
 
       - name: 锁定本次 EPUB 与文章清单
         id: built
@@ -323,6 +338,20 @@ jobs:
           if [ "${{ steps.sent.outputs.sent }}" = "true" ]; then STATUS=sent; else STATUS=failed; fi
           KE_DATA_DIR="$PWD/data" python3 "$GITHUB_WORKSPACE/scripts/issue_store.py" mark-send \
             --date "${{ steps.gate.outputs.issue_date }}" --log deliver.log --status "$STATUS" --source build
+
+      - name: 断言本期成品（NCX 结构 / 逐册取证 / 入书清单）
+        # 2026-12-22 审计 §0-2 + §G：这个项目的系统性风险是「没有证据也算通过」。
+        # 结构类（NCX/spine toc/navPoint/uid、逐册取证）永远算 error；
+        # 规则类（toc 字段、split_lang、占位条数）在阶段 1 只告警——目录打磨与占位还没搬回公开仓。
+        # 只报警不阻断记账：书已经到 Kindle 上了，阻断只会造成重发；「没发全」由 sent 步骤管。
+        if: always() && steps.issue.outputs.action == 'build'
+        continue-on-error: true
+        working-directory: work
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/assert_rules.py" \
+            --data-dir "$PWD/data" \
+            --date "${{ steps.gate.outputs.issue_date }}" \
+            --rules warn
 
       - name: 上传不可变成品 Release
         if: always() && steps.issue.outputs.action == 'build'
@@ -466,7 +495,7 @@ jobs:
         run: |
           mkdir -p logs
           tail -c 30000 deliver.log > logs/last-deliver-tail.log 2>/dev/null || true
-          git add -f logs/last-deliver-tail.log data/issues data/delivery-receipt.json data/resend-saved-result.json 2>/dev/null || true
+          git add -f logs/last-deliver-tail.log data/issues data/delivery-receipt.json data/delivery-receipt.jsonl data/receipt-archive data/resend-saved-result.json 2>/dev/null || true
           git commit -m "log: 投递日志 $(date -u '+%F %T')" || true
           git -c rebase.autoStash=true pull --rebase -q origin main || true
           git push -q origin main || echo "::warning::日志留痕推送失败"
