@@ -7,7 +7,8 @@ name: feed-capture
 # 2026-12-22 评审 1′ 第③④项：新增「引擎哈希自检」与「台账一致性检查」两步。
 # 两步都只告警、不阻断抓取 —— 「一篇都不许漏」优先于「必须干净」。
 # 2026-12-22 审计 P0-1 修正：哈希自检改为「公开仓自身 + 私有仓副本」两道，
-# 只查抓取侧 5 个脚本（capture_feed/check_sources/apply_sources/reddit_capture/sources_log）；
+# 只查抓取侧 4 个脚本（capture_feed/check_sources/reddit_capture/sources_log）；
+# apply_sources.py 私有仓版含 12-20/12-21 修复且公开仓不调用，明文排除、永不覆盖。
 # 投递侧 5 个（capture_sent/patch_window/ledger_after/window_gate/auto_fulltext）两仓本就不同，不进清单。
 
 on:
@@ -51,18 +52,18 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE"
           if sha256sum -c ENGINE_SHA256 --quiet 2>/dev/null; then
-            echo "公开仓抓取引擎 5/5 与 ENGINE_SHA256 一致"
+            echo "公开仓抓取引擎 4/4 与 ENGINE_SHA256 一致"
           else
             echo "::warning::公开仓抓取引擎与 ENGINE_SHA256 不一致，改过引擎请重算清单"
             sha256sum -c ENGINE_SHA256 2>&1 | grep -v ": OK" | head -10 || true
           fi
           cd "$GITHUB_WORKSPACE/work"
           if sha256sum -c "$GITHUB_WORKSPACE/ENGINE_SHA256" --quiet 2>/dev/null; then
-            echo "私有仓抓取副本 5/5 一致"
+            echo "私有仓抓取副本 4/4 一致"
           else
             echo "::warning::私有仓抓取副本存在漂移（只告警，照常抓取）:"
             sha256sum -c "$GITHUB_WORKSPACE/ENGINE_SHA256" 2>&1 | grep FAILED | head -10 || true
-            echo "  处理：跑 feedmill 的 scripts/sync-engine.sh <私有仓目录> --apply（只覆盖抓取侧 5 个，投递侧永不覆盖）"
+            echo "  处理：跑 feedmill 的 scripts/sync-engine.sh <私有仓目录> --apply（只覆盖抓取侧 4 个；apply_sources 与投递侧永不覆盖）"
           fi
 
       - name: 台账一致性检查（只告警，不阻断抓取）
