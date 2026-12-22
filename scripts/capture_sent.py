@@ -1015,10 +1015,26 @@ def _fix_and_split(msg):
         except Exception:
             pass
         rep = dict(reports[0] if reports else {})
+        # 母本的 items/spine_count 是全书口径；分册后必须标清口径，另补本册的
+        # part_spine，否则「按册核取证」会被全书数字骗（审计 D-5 / G-11）。
+        if "spine_count" in rep:
+            rep["spine_count_whole"] = rep["spine_count"]
+        if "items" in rep:
+            rep["items_whole"] = rep["items"]
+        rep["part_index"] = k
+        rep["parts_total"] = len(parts)
         rep["split"] = "%d/%d pages=%d" % (k, len(parts), pages)
         rep["split_lang"] = plang
         rep["split_cjk_ratio"] = pratio
         rep["bytes_after"] = len(blob)
+        try:
+            with zipfile.ZipFile(io.BytesIO(blob)) as _z:
+                _on = [n for n in _z.namelist() if n.lower().endswith(".opf")]
+                if _on:
+                    _ot = _z.read(_on[0]).decode("utf-8", "replace")
+                    rep["part_spine"] = len(re.findall(r"<itemref\b", _ot, re.I))
+        except Exception:
+            pass
         outs.append((m2, [rep]))
     sys.stderr.write("[capture_sent] split into %d parts\n" % len(parts))
     sys.stderr.flush()
@@ -1061,10 +1077,45 @@ def _fix_message(msg):
 
 
 def _write_forensics(reports, extra=None):
-    blob = {"time": time.strftime("%F %T"), "reports": reports or []}
+    """写本期取证。分册时**按册合并**，不再每封信覆盖掉前面几册（审计 G-11）。
+
+    旧行为是每封信 "w" 覆盖同一路径，3 册发完只剩第 3 册的报告，
+    于是「只有某一册坏了」这件事永远看不见。现在同一期内按 part_index 合并。
+    """
+    reports = [dict(r) for r in (reports or [])]
+    idx, total = None, None
+    for r in reports:
+        if r.get("part_index"):
+            idx = int(r["part_index"])
+            total = int(r.get("parts_total") or 0) or None
+            break
+    if idx is None:
+        idx, total = 1, 1
+    for r in reports:
+        r.setdefault("part_index", idx)
+        r.setdefault("parts_total", total or idx)
+
+    day = time.strftime("%F")
+    main_path = os.path.join(_SAVE_DIR, "epub-forensics.json")
+    merged = []
+    try:
+        with open(main_path, encoding="utf-8") as fp:
+            old = json.load(fp)
+        if old.get("day") == day and int(old.get("parts_total") or 0) == int(total or 0):
+            merged = [r for r in (old.get("reports") or []) if r.get("part_index")]
+    except Exception:
+        merged = []
+    merged = [r for r in merged if int(r.get("part_index") or 0) != idx]
+    merged.extend(reports)
+    merged.sort(key=lambda r: int(r.get("part_index") or 0))
+
+    blob = {"time": time.strftime("%F %T"), "day": day,
+            "parts_total": total, "reports": merged}
     if extra:
-        blob.update(extra)
-    for path in (os.path.join(_SAVE_DIR, "epub-forensics.json"),
+        for k, v in extra.items():
+            if k not in ("part_index", "parts_total"):
+                blob[k] = v
+    for path in (main_path,
                  os.path.join(os.path.dirname(_SAVE_DIR), "epub-forensics.json")):
         try:
             with open(path, "w", encoding="utf-8") as fp:
@@ -1072,8 +1123,8 @@ def _write_forensics(reports, extra=None):
         except Exception:
             pass
     try:
-        lines = []
-        for r in reports:
+        lines = ["parts_total=%s reports=%d" % (total, len(merged))]
+        for r in merged:
             lines.append("file=%s opf=%s status=%s layout_before=%s layout_forced=%s" % (
                 r.get("file"), r.get("opf"), r.get("status"),
                 r.get("layout_before"), r.get("layout_forced")))
@@ -1146,26 +1197,65 @@ def _data(self, msg):
 smtplib.SMTP.data = _data
 
 
-def _write_receipt(msg, to_addrs, path, error=None):
-    """把「这封信到底有没有被 SMTP 服务器收下」写进 /data，随仓库留痕。"""
+_RECEIPT_FILE = "delivery-receipt.jsonl"
+_LEGACY_RECEIPT_FILE = "delivery-receipt.json"
+
+
+def _receipt_dir():
+    return (os.path.dirname(_SAVE_DIR) if _SAVE_DIR.endswith("/books") else _SAVE_DIR)
+
+
+def _to_of(args, kwargs):
+    """回执里该记的收件人。
+
+    SMTP.send_message(self, msg, from_addr, to_addrs, ...) 的第 0 个位置参数是
+    发件人、第 1 个才是收件人；旧代码取 args[:1] 把发件人记成了收件人（审计 D-3）。
+    """
+    to = kwargs.get("to_addrs")
+    if to:
+        return to
+    if len(args) > 1:
+        return args[1]
+    return None
+
+
+def _write_receipt(msg, to_addrs, path, error=None, part_index=1, parts_total=1):
+    """把「这封信到底有没有被 SMTP 服务器收下」逐封追加到 /data/delivery-receipt.jsonl。
+
+    2026-12-22（审计 C-1 的前置）：原来是 "w" 覆盖写，分册发 3 封信后文件里只剩
+    第 3 封那一条，拿它判「3 册是否都送达」永远得到 1/3 → 天天判失败。改成追加。
+    老格式 delivery-receipt.json 仍写一份（只留末封），过渡期给旧解析方用。
+    """
     try:
         import hashlib
-        info = {"time": time.strftime("%F %T"), "path": path, "to": list(to_addrs or [])}
+        if isinstance(to_addrs, str):
+            to_list = [to_addrs]
+        else:
+            to_list = list(to_addrs or [])
+        info = {"time": time.strftime("%F %T"), "path": path,
+                "part_index": int(part_index), "parts_total": int(parts_total),
+                "to": to_list}
         att = []
-        for part in msg.walk():
-            fn = part.get_filename()
-            if fn:
-                data = part.get_payload(decode=True) or b""
-                att.append({"name": fn, "bytes": len(data),
-                            "sha256": hashlib.sha256(data).hexdigest()[:16]})
+        if msg is not None:
+            for part in msg.walk():
+                fn = part.get_filename()
+                if fn:
+                    data = part.get_payload(decode=True) or b""
+                    att.append({"name": fn, "bytes": len(data),
+                                "sha256": hashlib.sha256(data).hexdigest()[:16]})
+            info["subject"] = msg.get("Subject")
         info["attachments"] = att
-        info["subject"] = msg.get("Subject")
         info["smtp_data_reply"] = _last_data_reply or None
         if error:
             info["error"] = error
-        target = os.path.join(os.path.dirname(_SAVE_DIR) if _SAVE_DIR.endswith("/books") else _SAVE_DIR,
-                              "delivery-receipt.json")
-        with open(target, "w", encoding="utf-8") as f:
+        d = _receipt_dir()
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+        with open(os.path.join(d, _RECEIPT_FILE), "a", encoding="utf-8") as f:
+            f.write(json.dumps(info, ensure_ascii=False) + "\n")
+        with open(os.path.join(d, _LEGACY_RECEIPT_FILE), "w", encoding="utf-8") as f:
             json.dump(info, f, ensure_ascii=False, indent=1)
     except Exception:
         pass
@@ -1182,7 +1272,9 @@ def _send_message(self, msg, *args, **kwargs):
     except Exception:
         bundles = [(msg, [])]
     result = None
-    for m, reports in bundles:
+    to_addr = _to_of(args, kwargs)
+    total = len(bundles)
+    for idx, (m, reports) in enumerate(bundles, 1):
         try:
             _save_message(m, reports, path="send_message")
         except Exception:
@@ -1191,13 +1283,15 @@ def _send_message(self, msg, *args, **kwargs):
             result = _orig_send_message(self, m, *args, **kwargs)
         except Exception as e:
             try:
-                _write_receipt(m, kwargs.get("to_addrs") or args[:1], "send_message",
-                               error="%s: %s" % (type(e).__name__, e))
+                _write_receipt(m, to_addr, "send_message",
+                               error="%s: %s" % (type(e).__name__, e),
+                               part_index=idx, parts_total=total)
             except Exception:
                 pass
             raise
         try:
-            _write_receipt(m, kwargs.get("to_addrs") or args[:1], "send_message")
+            _write_receipt(m, to_addr, "send_message",
+                           part_index=idx, parts_total=total)
         except Exception:
             pass
     return result
@@ -1223,7 +1317,8 @@ def _sendmail(self, from_addr, to_addrs, msg, *args, **kwargs):
                 pass
             raise
     result = None
-    for m2, reports in bundles:
+    total = len(bundles)
+    for idx, (m2, reports) in enumerate(bundles, 1):
         out = m2.as_bytes()
         try:
             _save_message(m2, reports, path="sendmail")
@@ -1233,12 +1328,15 @@ def _sendmail(self, from_addr, to_addrs, msg, *args, **kwargs):
             result = _orig_sendmail(self, from_addr, to_addrs, out, *args, **kwargs)
         except Exception as e:
             try:
-                _write_receipt(m2, to_addrs, "sendmail", error="%s: %s" % (type(e).__name__, e))
+                _write_receipt(m2, to_addrs, "sendmail",
+                               error="%s: %s" % (type(e).__name__, e),
+                               part_index=idx, parts_total=total)
             except Exception:
                 pass
             raise
         try:
-            _write_receipt(m2, to_addrs, "sendmail")
+            _write_receipt(m2, to_addrs, "sendmail",
+                           part_index=idx, parts_total=total)
         except Exception:
             pass
     return result
