@@ -48,7 +48,11 @@ if [ ! -d "$DST/scripts" ]; then
   exit 2
 fi
 
-SHARED=(capture_feed.py check_sources.py apply_sources.py reddit_capture.py sources_log.py)
+SHARED=(capture_feed.py check_sources.py reddit_capture.py sources_log.py)
+# apply_sources.py 只报告、绝不覆盖（2026-12-22 验收）：私有仓那份 178 行，
+# 含 12-20「同址多通道」与 12-21「active 占位保护」两处修复（误删财新 879 的教训），
+# 公开仓这份 140 行是旧的；且公开仓 workflows 根本不调用它。按 SHARED 处理会把修复抹掉。
+PRIVATE_ONLY=(apply_sources.py)
 DELIVERY=(capture_sent.py patch_window.py ledger_after.py window_gate.py auto_fulltext.py)
 
 drift=0
@@ -71,6 +75,17 @@ for f in "${SHARED[@]}"; do
   fi
 done
 
+echo "== 只报告（私有仓独有且更新，禁止覆盖）=="
+for f in "${PRIVATE_ONLY[@]}"; do
+  s="$SRC/scripts/$f"; d="$DST/scripts/$f"
+  if [ ! -f "$s" ] || [ ! -f "$d" ]; then echo "  MISSING $f"; continue; fi
+  if cmp -s "$s" "$d"; then
+    echo "  SAME    $f"
+  else
+    printf "  KEEP    %-18s 公开 %s 行 / 私有 %s 行（私有仓版含修复且公开仓不调用，永不覆盖）\n" "$f" "$(wc -l <"$s" | tr -d ' ')" "$(wc -l <"$d" | tr -d ' ')"
+  fi
+done
+
 echo "== 投递侧（分仓各自维护，禁止覆盖）=="
 for f in "${DELIVERY[@]}"; do
   s="$SRC/scripts/$f"; d="$DST/scripts/$f"
@@ -85,7 +100,7 @@ done
 echo
 if [ -n "$APPLY" ]; then
   ( cd "$SRC" && sha256sum "${SHARED[@]/#/scripts/}" > ENGINE_SHA256 )
-  echo "已重写 $SRC/ENGINE_SHA256（仅抓取侧 5 个）"
+  echo "已重写 $SRC/ENGINE_SHA256（仅抓取侧 4 个，apply_sources 不在内）"
 fi
 if [ "$drift" -eq 0 ]; then echo "结论：抓取侧无漂移。"; else echo "结论：抓取侧存在漂移，见上。"; fi
 exit "$drift"
