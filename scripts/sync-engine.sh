@@ -3,7 +3,7 @@
 #
 # 为什么改版（2026-12-22 第三方审计 P0-1，已逐条实测确认）：
 #   原版声称「10 个脚本单向同步、两仓一致」，实测不成立：
-#   - capture_sent.py：私有 1850 行 / 公开 1253 行。私有独有 27 个函数，含
+#   - capture_sent.py：私有 1850 行 / 公开 1253 行。私有独有 18 个顶层函数（含嵌套闭包共 27 个），含
 #     _toc_polish / _toc_hierarchy / polish_bytes / translate / _split_zh /
 #     _declutter / load_day_map / collect_titles（目录打磨与翻译）；公开独有
 #     install_local_archive_dns_fallback。
@@ -15,15 +15,18 @@
 #   所以整份覆盖 = 直接改投递行为，可能删掉私有仓独有的排版/翻译能力。
 #
 # 本版纪律（两类脚本分开管）：
-#   抓取侧（共用，允许一致）：capture_feed.py / check_sources.py / apply_sources.py /
-#                             reddit_capture.py / sources_log.py
+#   抓取侧（共用，允许一致）：capture_feed.py / check_sources.py / reddit_capture.py /
+#                             sources_log.py（共 4 个）
+#   只报告不覆盖（apply_sources.py）：私有仓版 178 行含 12-20「同址多通道」与
+#                             12-21「active 占位保护」两处修复；本仓 140 行是旧版且
+#                             本仓 workflow 不调用它。按共用处理会把修复抹回旧版。
 #   投递侧（分仓各自维护，禁止互相同步）：capture_sent.py / patch_window.py /
 #                             ledger_after.py / window_gate.py / auto_fulltext.py /
 #                             patch_*.py / notes_*.py / article_dedup.py
 #
 # 用法：
 #   ./scripts/sync-engine.sh <私有仓根目录>           # 只打印漂移报告（默认，安全）
-#   ./scripts/sync-engine.sh <私有仓根目录> --apply   # 仅把抓取侧 5 个覆盖到私有仓
+#   ./scripts/sync-engine.sh <私有仓根目录> --apply   # 仅把抓取侧 4 个覆盖到私有仓
 #
 # 退出码：0 = 抓取侧无漂移；1 = 有漂移
 
