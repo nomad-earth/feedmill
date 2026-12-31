@@ -83,6 +83,45 @@ def _token(explicit):
     return explicit or os.environ.get("LOCK_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 
 
+# ---------------------------------------------------------------- 投递优先权（A 方案，2026-12-31）
+# 背景：两个仓各自挂自己的 scripts/capture_sent.py 出书，两份早已漂移——公开仓这份停在
+# 12-18 前后，既没有「源必入册」占位（零条源整节消失，12-31 实测 157 个源无声缺席），
+# 也没有 12-25 的命名识别修复。cron 3,33 每半小时一枪，永远抢在私仓 06:07 那枪前面，
+# 于是「谁先发」决定了书的形态，占位修好了也到不了成品里。
+#
+# 用户 12-31 拍板 A 方案：**私仓优先，公开仓只兜底**——北京 07:40 之前一律让位，
+# 07:40 之后若仍没有当日成功记录，本仓照常发，保证「一封不少」。
+#
+# 落在 lock 模块而不是 workflow 里，是因为本机 gh 令牌没有 workflow scope（写不进
+# .github/workflows），而这里本来就是「现在能不能发」的唯一闸口。两条护栏：
+#   1. 只对公开仓生效（repo_name 末段必须是 feedmill）——将来若有人把本文件同步回私仓，
+#      也不会把私仓自己也拦住，变成两边都不发。
+#   2. 只拦「自动档」：check_success 且非 force，且没带 WINDOW_INPUT / CONFIRM_INPUT
+#      （补发、手动窗口、test 都是人明确要发，一律不拦）。
+DEFER_REPO_BASENAMES = ("feedmill",)
+DEFER_UNTIL_HHMM = int(os.environ.get("KE_DEFER_UNTIL_HHMM", "740"))  # 北京时间 HHMM
+
+
+def _defer_reason(repo_name):
+    try:
+        if not DEFER_UNTIL_HHMM:
+            return ""
+        base = str(repo_name or "").split("/")[-1].strip().lower()
+        if base not in DEFER_REPO_BASENAMES:
+            return ""
+        if (os.environ.get("WINDOW_INPUT") or "").strip():
+            return ""
+        if (os.environ.get("CONFIRM_INPUT") or "").strip():
+            return ""
+        cst = _now() + datetime.timedelta(hours=8)
+        if int(cst.strftime("%H%M")) >= DEFER_UNTIL_HHMM:
+            return ""
+        return "北京 %s < %02d:%02d" % (cst.strftime("%H:%M"),
+                                       DEFER_UNTIL_HHMM // 100, DEFER_UNTIL_HHMM % 100)
+    except Exception:
+        return ""
+
+
 def acquire(repo, token, issue_date, run_id, repo_name, ttl_min=150,
             check_success=False, force=False):
     """返回 (code, msg)：0 持有锁，2 被占用，3 抢到但已送达（已释放），1 错误。
@@ -90,7 +129,14 @@ def acquire(repo, token, issue_date, run_id, repo_name, ttl_min=150,
     check_success=True 时，抢到锁后会再读一次 logs/last-success-date.txt：
     另一仓可能恰好在抢锁前投完并写了标记，此时释放锁并返回 3（跳过）。
     force=True 跳过这次复查（补发/重发语义：明确要再发一封）。
+
+    另有投递优先权：公开仓在北京 07:40 前的自动档一律让位私仓（见 _defer_reason），
+    返回 3（语义同「不必再发」），不抢锁、不写任何状态。
     """
+    if check_success and not force:
+        _why = _defer_reason(repo_name)
+        if _why:
+            return 3, "A 方案让位：%s，优先等私仓发信（本仓 07:40 后兜底）" % _why
     path = _lock_path(issue_date)
     now = _now()
     payload = {"run_id": str(run_id), "repo": repo_name,
