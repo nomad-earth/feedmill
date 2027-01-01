@@ -194,3 +194,48 @@ def test_deferred_hook_patches_when_calibre_appears_later():
                 del builtins._ke_no_new_hook
             except Exception:
                 pass
+
+def test_stub_urls_are_unique_so_dedupe_keeps_all():
+    """镜像的 FeedCollection 会按 url 去重，占位共用一个兜底 url 就会只剩第一个。
+
+    真实数据里 276 个 0 更新源只保留 1 个占位，其余小节全被清掉。
+    """
+    class Article(object):
+        def __init__(self, id=None, title="", url="", author="", summary="",
+                     published=None, content=""):
+            self.id, self.title, self.url = id, title, url
+            self.content, self.summary = content, summary
+
+    class FeedCollection(object):
+        def __init__(self, feeds):
+            kept = [f for f in feeds if len(getattr(f, "articles", []) or []) > 0]
+            out, seen = [], set()
+            for f in kept:
+                arts = []
+                for a in f.articles:
+                    key = a.url or ("~" + str(a.content))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    arts.append(a)
+                f.articles = arts
+                if arts:
+                    out.append(f)
+            self.feeds = out
+
+    for name in ("calibre", "calibre.web", "calibre.web.feeds"):
+        sys.modules.pop(name, None)
+    cal, web, feeds = (types.ModuleType(n) for n in
+                       ("calibre", "calibre.web", "calibre.web.feeds"))
+    feeds.Article, feeds.FeedCollection = Article, FeedCollection
+    web.feeds = feeds
+    cal.web = web
+    sys.modules["calibre"], sys.modules["calibre.web"], sys.modules["calibre.web.feeds"] = cal, web, feeds
+
+    _load_patch_func()()
+    # url 为空的源（没有归档地址时就是这种）也必须各留一节
+    feeds_in = [_Feed("源A", "", 0), _Feed("源B", "", 0), _Feed("源C", "", 0)]
+    fc = FeedCollection(feeds_in)
+    assert len(fc.feeds) == 3, "占位 url 撞车被去重，只剩 %d 节" % len(fc.feeds)
+    titles = [f.articles[0].title for f in fc.feeds]
+    assert len(set(titles)) == 3

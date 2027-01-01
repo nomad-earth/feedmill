@@ -1420,9 +1420,14 @@ def _ke_install_no_new_patch():
                 # （源码注释就是 `self.date = published #time.struct_time`），传 datetime 会
                 # 在 dt_factory 里抛 TypeError，被下面的 except 吞掉 → 占位静默消失。
                 # 标准 calibre 则要 datetime，所以两种都试一遍。
+                # 2027-01-01：占位文章必须各有唯一 url。镜像的 Article.is_same_as() 只比 url
+                # （url 为空才比 content），FeedCollection 会去重 —— 所有占位共用同一个兜底
+                # url 时，275 个源里只剩第一个占位，其余小节又被清空。
+                _slug = "".join(ch if ch.isalnum() or ch in "-_" else "-"
+                                for ch in "%s-%s" % (dom or title, now))[:80]
                 _kw = dict(id="ke-no-new-%s" % abs(hash(title + now)),
                            title="【今日无新增】%s（%s）" % (title, dom),
-                           url=url or "https://example.com/",
+                           url=url or ("https://example.com/no-new/%s" % _slug),
                            author="",
                            summary="今日无新增")
                 art = None
