@@ -1308,14 +1308,24 @@ def _sendmail(self, from_addr, to_addrs, msg, *args, **kwargs):
     except Exception:
         bundles = None
     if not bundles:
+        # 2027-01-01：这条分支原来只在失败时写回执，成功就直接 return。
+        # 结果是「信明明发出去了、回执文件却是空的」，紧接着的 delivery_verdict
+        # 判 receipt-missing → 整轮记成失败、账本不写 → 下一个哨兵又发一封（重复轰炸）。
+        # 只要 SMTP 收下了，就必须留一条成功回执。
         try:
-            return _orig_sendmail(self, from_addr, to_addrs, msg, *args, **kwargs)
+            _result = _orig_sendmail(self, from_addr, to_addrs, msg, *args, **kwargs)
         except Exception as e:
             try:
                 _write_receipt(None, to_addrs, "sendmail", error="%s: %s" % (type(e).__name__, e))
             except Exception:
                 pass
             raise
+        try:
+            _write_receipt(locals().get("m"), to_addrs, "sendmail",
+                           part_index=1, parts_total=1)
+        except Exception:
+            pass
+        return _result
     result = None
     total = len(bundles)
     for idx, (m2, reports) in enumerate(bundles, 1):
@@ -1405,14 +1415,29 @@ def _ke_install_no_new_patch():
                         "<p>保留这一节，是为了让你一眼看出这个源仍在正常抓取、"
                         "只是今天没有产出，而不是它从订阅里消失了。</p>") % (
                     title, dom, now, _src_line)
-                art = Article(
-                    id="ke-no-new-%s" % abs(hash(title + now)),
-                    title="【今日无新增】%s（%s）" % (title, dom),
-                    url=url or "https://example.com/",
-                    author="",
-                    summary="今日无新增",
-                    published=_dt.datetime.now(),
-                    content=body)
+                # 2027-01-01：published 的类型要随宿主 calibre 走。
+                # KindleEar 镜像里这套 calibre 是裁剪版，Article 明确要求 time.struct_time
+                # （源码注释就是 `self.date = published #time.struct_time`），传 datetime 会
+                # 在 dt_factory 里抛 TypeError，被下面的 except 吞掉 → 占位静默消失。
+                # 标准 calibre 则要 datetime，所以两种都试一遍。
+                _kw = dict(id="ke-no-new-%s" % abs(hash(title + now)),
+                           title="【今日无新增】%s（%s）" % (title, dom),
+                           url=url or "https://example.com/",
+                           author="",
+                           summary="今日无新增")
+                art = None
+                try:
+                    art = Article(published=_dt.datetime.now(), content=body, **_kw)
+                except Exception:
+                    art = None
+                if art is None:
+                    try:
+                        import time as _time
+                        art = Article(published=_time.localtime(), content=body, **_kw)
+                    except Exception:
+                        art = None
+                if art is None:
+                    return None
                 art.downloaded = True
                 return art
             except Exception:
@@ -1446,8 +1471,63 @@ def _ke_install_no_new_patch():
         pass
 
 
+
+
+# ===== 2027-01-01：安装时机修复 =====
+# 事故：上面这个补丁在 sitecustomize 阶段就尝试 import calibre，但此时 calibre 还不在
+# sys.path 上（要等 main.py 自己插 application/lib），而且 main.py 还要先把 default_log
+# 塞进 builtins 才导得动 calibre。于是补丁静默失败，一整天 154 个 0 条更新源全部消失，
+# 01-01 断言直接报 assert[D2]「154 个源 0 条，清单里 0 条【今日无新增】占位」。
+# 修法：不赌时机，挂一个 __import__ 观察器，等 calibre.web.feeds 真被导进来的那一刻再装。
+def _ke_no_new_hook_install():
+    try:
+        import builtins
+        if getattr(builtins, "_ke_no_new_hook", False):
+            return
+        _orig_import = builtins.__import__
+        _state = {"busy": False, "done": False}
+
+        def _probe():
+            try:
+                from calibre.web.feeds import FeedCollection as _FC
+            except Exception:
+                return False
+            if getattr(_FC, "_ke_no_new", False):
+                return True
+            _ke_install_no_new_patch()
+            return bool(getattr(_FC, "_ke_no_new", False))
+
+        def _imp(name, *args, **kwargs):
+            mod = _orig_import(name, *args, **kwargs)
+            if (not _state["done"] and not _state["busy"]
+                    and isinstance(name, str) and name.startswith("calibre")):
+                _state["busy"] = True
+                try:
+                    _state["done"] = _probe()
+                except Exception:
+                    pass
+                finally:
+                    _state["busy"] = False
+            return mod
+
+        builtins.__import__ = _imp
+        builtins._ke_no_new_hook = True
+        try:
+            if "calibre.web.feeds" in sys.modules:
+                _state["done"] = _probe()
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 try:
     _ke_install_no_new_patch()
+except Exception:
+    pass
+
+try:
+    _ke_no_new_hook_install()
 except Exception:
     pass
 

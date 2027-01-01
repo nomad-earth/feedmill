@@ -125,3 +125,72 @@ def test_patch_is_idempotent_and_swallowable(monkeypatch):
     empty = _Feed("空源", "https://a.example/f.xml", 0)
     fc = FeedCollection([empty])
     assert len(fc.feeds) == 0, "KE_NO_NEW_PATCH=0 应该回到 calibre 原生行为"
+
+def test_published_struct_time_fallback():
+    """镜像里这套 calibre 的 Article 只吃 time.struct_time，datetime 会 TypeError。
+
+    01-01 事故就是这里：占位 Article 用 datetime 构造 → 抛异常被吞 → 空源照样被丢，
+    一整天 154 个源在书里消失。这里锁死「datetime 不行就退 struct_time」。
+    """
+    import time as _time
+
+    for name in ("calibre", "calibre.web", "calibre.web.feeds"):
+        sys.modules.pop(name, None)
+    mods = types.ModuleType("calibre"), types.ModuleType("calibre.web")
+    feeds = types.ModuleType("calibre.web.feeds")
+
+    class Article(object):
+        def __init__(self, id=None, title="", url="", author="", summary="",
+                     published=None, content=""):
+            # 复刻镜像：只接受 struct_time，传 datetime 直接炸
+            published[0:6]
+            self.id, self.title, self.url = id, title, url
+            self.summary, self.content = summary, content
+
+    class FeedCollection(object):
+        def __init__(self, feeds):
+            self.feeds = [f for f in feeds if len(getattr(f, "articles", []) or []) > 0]
+
+    feeds.Article = Article
+    feeds.FeedCollection = FeedCollection
+    mods[1].feeds = feeds
+    mods[0].web = mods[1]
+    sys.modules["calibre"], sys.modules["calibre.web"], sys.modules["calibre.web.feeds"] = mods[0], mods[1], feeds
+
+    _load_patch_func()()
+    empty = _Feed("深圳新闻网", "http://127.0.0.1:8123/sznews.xml", 0)
+    fc = FeedCollection([empty])
+    assert len(fc.feeds) == 1, "struct_time 兼容分支没生效，空源被丢了"
+    assert "【今日无新增】" in empty.articles[0].title
+
+
+def test_deferred_hook_patches_when_calibre_appears_later():
+    """sitecustomize 阶段 calibre 还不可导入（要等 main.py 插路径），钩子必须补装。"""
+    import builtins
+    for name in ("calibre", "calibre.web", "calibre.web.feeds"):
+        sys.modules.pop(name, None)
+
+    src = open(TARGET, encoding="utf-8").read()
+    tree = ast.parse(src)
+    ns = {"os": os, "sys": sys, "__name__": "ke_hook_probe"}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in (
+                "_ke_install_no_new_patch", "_ke_no_new_hook_install"):
+            exec(compile(ast.get_source_segment(src, node), "<capture_sent>", "exec"), ns)
+
+    orig_import = builtins.__import__
+    had_flag = getattr(builtins, "_ke_no_new_hook", None)
+    try:
+        ns["_ke_no_new_hook_install"]()      # 此刻 calibre 不存在；钩子只挂观察器
+        Article, FeedCollection = _fake_calibre()   # 模拟 main.py 之后 calibre 变得可导入
+        builtins.__import__("calibre.web.feeds")    # 触发观察器
+        assert getattr(FeedCollection, "_ke_no_new", False) is True, "钩子没有补装占位补丁"
+        empty = _Feed("空源", "http://127.0.0.1:8123/a.xml", 0)
+        assert len(FeedCollection([empty]).feeds) == 1
+    finally:
+        builtins.__import__ = orig_import
+        if had_flag is None:
+            try:
+                del builtins._ke_no_new_hook
+            except Exception:
+                pass
