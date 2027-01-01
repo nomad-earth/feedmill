@@ -106,7 +106,13 @@ def _token(explicit):
 #   2. 只拦「自动档」：check_success 且非 force，且没带 WINDOW_INPUT / CONFIRM_INPUT
 #      （补发、手动窗口、test 都是人明确要发，一律不拦）。
 DEFER_REPO_BASENAMES = ("feedmill",)
-DEFER_UNTIL_HHMM = int(os.environ.get("KE_DEFER_UNTIL_HHMM", "740"))  # 北京时间 HHMM
+# 2027-01-01 事故后：默认关闭让位（0 = 不让位，本仓照发）。
+# 原因：私仓的出版社这条链必须跑在本机 self-hosted runner（私有仓托管分钟数按量计费、12-16 已耗尽），
+# 一旦这台 Mac 睡了 / Docker 没起，私仓就不出书；而公开仓是公共仓库，Actions 分钟免费、跑在云端，
+# 是唯一不依赖本机的投递方。让位把「唯一不依赖本机的投递方」在关键时刻关掉了，等于两边都可能不发。
+# 现在改成：公开仓默认发；真要让位（例如私仓短暂在跑）时显式设 KE_DEFER_UNTIL_HHMM=740，
+# 且仍然只认「私仓今天确实在跑」这一条证据。
+DEFER_UNTIL_HHMM = int(os.environ.get("KE_DEFER_UNTIL_HHMM", "0"))  # 北京时间 HHMM，0=不让位
 # 晚于这个钟点还没看到私仓动静，就不再等（私仓 schedule 可能延迟数小时，
 # 但 07:40 之后本仓本来就照发，这里只用来给「等证据」兜一个上限）。
 DEFER_EVIDENCE_SINCE_HHMM = int(os.environ.get("KE_DEFER_SINCE_HHMM", "0"))
