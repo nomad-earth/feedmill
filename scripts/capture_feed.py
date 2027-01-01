@@ -384,8 +384,14 @@ def parse_items(xml_text, default_title="untitled"):
         d["link"] = (link_el.get("href") if link_el is not None else "") or ""
         d["description"] = (entry.findtext(ns + "content")
                             or entry.findtext(ns + "summary") or "").strip()
-        d["pubDate"] = (entry.findtext(ns + "updated")
-                        or entry.findtext(ns + "published") or "").strip()
+        # 2027-01-01 修（旧期重复投递）：以前取 updated 优先。Atom 的 updated 会被
+        # 站点反复改写（编辑旧文、重建站点、模板升级都会刷新），于是几周前的旧期
+        # 会带着"今天"的时间回到窗口里被重发一次。published 才是首发时间，优先取它；
+        # 只有完全没有 published 的源才退回 updated。
+        # 实测证据：阮一峰 atom 第 425 期 published=2026-12-25T00:21:46Z，
+        # 而 updated 被刷成 2026-12-31T08:12:58Z，导致 01-01 那本书又发了一次。
+        d["pubDate"] = (entry.findtext(ns + "published")
+                        or entry.findtext(ns + "updated") or "").strip()
         for le in entry.findall(ns + "link"):
             if (le.get("rel") or "") == "enclosure":
                 d["enclosure"] = ("%s %s" % (le.get("type") or "", le.get("href") or "")).strip()

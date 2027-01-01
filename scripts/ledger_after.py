@@ -20,7 +20,12 @@ ITEMS = os.path.join(DATA, 'last_build_items.jsonl')
 META = os.path.join(DATA, 'last_build_meta.json')
 LEDGER = os.path.join(DATA, 'sent_urls.json.gz')
 LAST = os.path.join(DATA, 'last_send.json')
-KEEP_HOURS = float(os.environ.get('KE_LEDGER_KEEP_HOURS', '720'))
+# 2027-01-01 修（旧期重复投递）：私仓同名脚本曾写死 48 小时、公开仓 720，
+# 两仓不一致 → 谁最后跑谁把对方记住的已发身份剪掉（01-01 实测 153,951→15,718 键，
+# 12-26 已发的阮一峰第 425 期因此被重发）。统一 30 天，且只允许往上调。
+LEDGER_KEEP_MIN_HOURS = 720
+KEEP_HOURS = max(LEDGER_KEEP_MIN_HOURS,
+                 float(os.environ.get('KE_LEDGER_KEEP_HOURS', '720')))
 REQUIRE_MARKER = os.environ.get('KE_REQUIRE_RECORD_MARKER', '') == '1'
 
 
