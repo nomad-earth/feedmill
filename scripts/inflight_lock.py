@@ -89,8 +89,15 @@ def _token(explicit):
 # 也没有 12-25 的命名识别修复。cron 3,33 每半小时一枪，永远抢在私仓 06:07 那枪前面，
 # 于是「谁先发」决定了书的形态，占位修好了也到不了成品里。
 #
-# 用户 12-31 拍板 A 方案：**私仓优先，公开仓只兜底**——北京 07:40 之前一律让位，
-# 07:40 之后若仍没有当日成功记录，本仓照常发，保证「一封不少」。
+# 用户 12-31 拍板 A 方案：**私仓优先，公开仓只兜底**。
+#
+# 2027-01-01 修：原来「北京 07:40 前钟表让位」，前提是私仓那枪真的会来；实测并不成立——
+# 私仓 deliver.yml 的 GitHub schedule 常年不按时触发（12-31 那天 priv 全天没有一次
+# 22:07Z/22:37Z 的定时运行），兜底 nudge 又挂在私仓 capture-feed 上，而它从 12-21 起
+# 就没再跑过。结果 01-01 06:07 cron-job.org 打到本仓，本仓照着规则让位、私仓没来，
+# 用户一封信都没收到（logs/last-success-date.txt 停在 12-31）。
+# 所以让位不再看钟，改看**证据**：私仓今天有没有投递真的在跑（queued/in_progress）
+# 或已经跑成功。看不到这类证据就本仓照发；宁可发的是公开仓版本，也不能整封消失。
 #
 # 落在 lock 模块而不是 workflow 里，是因为本机 gh 令牌没有 workflow scope（写不进
 # .github/workflows），而这里本来就是「现在能不能发」的唯一闸口。两条护栏：
@@ -100,9 +107,48 @@ def _token(explicit):
 #      （补发、手动窗口、test 都是人明确要发，一律不拦）。
 DEFER_REPO_BASENAMES = ("feedmill",)
 DEFER_UNTIL_HHMM = int(os.environ.get("KE_DEFER_UNTIL_HHMM", "740"))  # 北京时间 HHMM
+# 晚于这个钟点还没看到私仓动静，就不再等（私仓 schedule 可能延迟数小时，
+# 但 07:40 之后本仓本来就照发，这里只用来给「等证据」兜一个上限）。
+DEFER_EVIDENCE_SINCE_HHMM = int(os.environ.get("KE_DEFER_SINCE_HHMM", "0"))
+
+RUNS_API = ("https://api.github.com/repos/%s/actions/workflows/deliver.yml/runs"
+            "?created=%s&per_page=20")
 
 
-def _defer_reason(repo_name):
+def _priv_deliver_state(repo, token):
+    """私仓今天有没有投递在跑 / 已跑成 —— 让位判定唯一的依据。
+
+    返回 "running"（在跑，别抢）/ "ok"（已发成，本仓后面自然会跳过）/ ""（没证据）。
+    任何异常一律返回 ""：宁可本仓多看一眼锁、也不能把「没人发」当成「私仓在发」。
+    """
+    if not repo or not token:
+        return ""
+    try:
+        import urllib.parse as _up
+        cst_now = _now() + datetime.timedelta(hours=8)
+        since_cst = cst_now.replace(hour=0, minute=0, second=0, microsecond=0) \
+            + datetime.timedelta(minutes=DEFER_EVIDENCE_SINCE_HHMM % 60,
+                                 hours=DEFER_EVIDENCE_SINCE_HHMM // 100)
+        since = (since_cst - datetime.timedelta(hours=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        url = RUNS_API % (repo, _up.quote(">=" + since, safe=""))
+        req = urllib.request.Request(url, headers={
+            "Authorization": "Bearer " + token,
+            "Accept": "application/vnd.github+json",
+        })
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read() or b"{}")
+        for run in (data.get("workflow_runs") or []):
+            status = (run.get("status") or "").lower()
+            if status in ("queued", "in_progress", "pending", "waiting", "requested"):
+                return "running"
+            if status == "completed" and (run.get("conclusion") or "") == "success":
+                return "ok"
+        return ""
+    except Exception:
+        return ""
+
+
+def _defer_reason(repo_name, repo="", token=""):
     try:
         if not DEFER_UNTIL_HHMM:
             return ""
@@ -116,8 +162,12 @@ def _defer_reason(repo_name):
         cst = _now() + datetime.timedelta(hours=8)
         if int(cst.strftime("%H%M")) >= DEFER_UNTIL_HHMM:
             return ""
-        return "北京 %s < %02d:%02d" % (cst.strftime("%H:%M"),
-                                       DEFER_UNTIL_HHMM // 100, DEFER_UNTIL_HHMM % 100)
+        state = _priv_deliver_state(repo, token)
+        if state == "running":
+            return "私仓今日投递在跑（北京 %s）" % cst.strftime("%H:%M")
+        if state == "ok":
+            return ""     # 已发成，后面 check_success 读到标记自然会跳过
+        return ""         # 看不到私仓动静 → 本仓照发，不许整封消失
     except Exception:
         return ""
 
@@ -134,7 +184,7 @@ def acquire(repo, token, issue_date, run_id, repo_name, ttl_min=150,
     返回 3（语义同「不必再发」），不抢锁、不写任何状态。
     """
     if check_success and not force:
-        _why = _defer_reason(repo_name)
+        _why = _defer_reason(repo_name, repo, token)
         if _why:
             return 3, "A 方案让位：%s，优先等私仓发信（本仓 07:40 后兜底）" % _why
     path = _lock_path(issue_date)
