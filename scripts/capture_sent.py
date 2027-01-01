@@ -1349,3 +1349,105 @@ install_local_archive_dns_fallback()
 
 sys.stderr.write("[capture_sent] loaded, save_dir=%s, epub_fix=on\n" % _SAVE_DIR)
 sys.stderr.flush()
+
+# ===== 2027-01-01 移植自私仓 scripts/capture_sent.py（同一份「源必入册」补丁）=====
+# 为什么要搬：私仓投递只能跑在本机 self-hosted runner（GitHub 托管额度对私有仓按分钟计费，
+# 12-16 已耗尽），于是「每天有没有书」被绑在了这台 Mac 醒着、Docker 起着之上。
+# 占位逻辑本身只依赖 calibre 的 Article/FeedCollection，跟私仓数据无关，搬过来后
+# 公开仓（公共仓库，Actions 分钟数免费）也能出带【今日无新增】的书，本机可以彻底退出投递链。
+
+# ==================== 2026-12-19 路三补丁：源必入册 ====================
+# 问题：calibre 的 FeedCollection 构造时执行 [f for f in feeds if len(f.articles) > 0]，
+# 今天没新文章的源直接被丢掉，书里连小节都不留，用户分不清"源没内容"还是"源挂了"。
+# 做法：保留空源，并给它塞一条占位文章（【今日无新增】源名（域名）＋抓取时刻＋源地址），
+# 让每个订阅源在书里都有一节。任何异常都吞掉，绝不影响投递。
+def _ke_install_no_new_patch():
+    try:
+        if os.environ.get("KE_NO_NEW_PATCH", "1") != "1":
+            return
+        import datetime as _dt
+        from calibre.web.feeds import Article, FeedCollection
+        if getattr(FeedCollection, "_ke_no_new", False):
+            return
+        _orig_init = FeedCollection.__init__
+
+        def _make_stub(src):
+            try:
+                url = ""
+                title = ""
+                try:
+                    url = getattr(src, "url", "") or ""
+                    title = getattr(src, "title", "") or ""
+                except Exception:
+                    pass
+                if not title:
+                    # 定制 RSS 时 feed 对象自带 title 属性（可能叫 _title）
+                    title = getattr(src, "_title", "") or "未知源"
+                try:
+                    dom = url.split("//")[-1].split("/")[0] if url else ""
+                except Exception:
+                    dom = ""
+                # 2026-12-31：所有订阅源在书里都是 http://127.0.0.1:8123/<id>.xml（本机 feed 服务），
+                # 直接取域名会让 157 个小节全印成「（127.0.0.1:8123）」，等于没信息。
+                # 命中本地地址时改印订阅 id（归档文件名），那是用户认得的那个名字。
+                if dom.startswith("127.") or dom.startswith("localhost") or dom.startswith("[::1]"):
+                    try:
+                        _b = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+                        dom = _b[:-4] if _b.endswith(".xml") else _b
+                    except Exception:
+                        dom = ""
+                _is_local = url.split("//")[-1].split("/")[0].startswith(("127.", "localhost", "[::1]"))
+                now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+                _src_line = ("本机归档 %s（原站正文由抓取端补齐）" % url) if _is_local else url
+                body = ("<h3>【今日无新增】%s（%s）</h3>"
+                        "<p>本源于 %s 完成抓取，窗口内没有新条目。</p>"
+                        "<p>源地址：%s</p>"
+                        "<p>保留这一节，是为了让你一眼看出这个源仍在正常抓取、"
+                        "只是今天没有产出，而不是它从订阅里消失了。</p>") % (
+                    title, dom, now, _src_line)
+                art = Article(
+                    id="ke-no-new-%s" % abs(hash(title + now)),
+                    title="【今日无新增】%s（%s）" % (title, dom),
+                    url=url or "https://example.com/",
+                    author="",
+                    summary="今日无新增",
+                    published=_dt.datetime.now(),
+                    content=body)
+                art.downloaded = True
+                return art
+            except Exception:
+                return None
+
+        def _patched_init(self, feeds):
+            _all = list(feeds or [])
+            _fixed = []
+            for _f in _all:
+                try:
+                    if len(getattr(_f, "articles", []) or []) == 0:
+                        _stub = _make_stub(_f)
+                        if _stub is not None:
+                            try:
+                                _f.articles.append(_stub)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                # 有文章的、或成功塞了占位的，都留下
+                try:
+                    if len(getattr(_f, "articles", []) or []) > 0:
+                        _fixed.append(_f)
+                except Exception:
+                    _fixed.append(_f)
+            _orig_init(self, _fixed)
+
+        FeedCollection.__init__ = _patched_init
+        FeedCollection._ke_no_new = True
+    except Exception:
+        pass
+
+
+try:
+    _ke_install_no_new_patch()
+except Exception:
+    pass
+
