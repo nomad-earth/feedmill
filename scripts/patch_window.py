@@ -167,8 +167,12 @@ NEW_POPULATE = """        for item in entries:
             import json as _ke_wm_json, os as _ke_wm_os
             _ke_wm_dir = _ke_wm_os.environ.get('KE_LEDGER_DIR', '/data')
             _ke_wm_cursor_p = _ke_wm_os.path.join(_ke_wm_dir, 'last_send.json')
-            _ke_force_ledger = '__force_window_no_ledger__' in _ke_wm_os.environ.get('KE_LEDGER_FILE', '')
-            if (not _ke_force_ledger and _ke_dedup is not None and
+            # 2027-01-01 修（BUG-20270101-02）：这里原来带一个 force 开关，
+            # force / 补发 / 手动窗口通道会跳过源日期水位。01-01 那次 force 重建
+            # 因此把 repowatch 归档里 12-13~01-01 共 20 天的日报一次性全倒进书里。
+            # 水位不是"当日去重"，而是"早于已成功发送日期的滚动日报不再发"，
+            # 补发与重建同样受它约束，所以这个开关必须拿掉。
+            if (_ke_dedup is not None and
                     _ke_wm_os.path.exists(_ke_wm_cursor_p)):
                 with open(_ke_wm_cursor_p, encoding='utf-8') as _ke_wm_f:
                     _ke_wm_cursor = _ke_wm_json.load(_ke_wm_f)
