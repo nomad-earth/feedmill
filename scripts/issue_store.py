@@ -135,11 +135,39 @@ def copy_manifest(date_text: str) -> tuple[str, str, int]:
     return str(dst_items), str(dst_urls), count
 
 
+REBUILD_REQUEST = DATA / "rebuild-request.json"
+
+
+def rebuild_requested(date_text: str):
+    """私有仓里放一份 rebuild-request.json 指定某期「明确重建」，返回原因或 None。
+
+    2027-01-02：成品本身被 Amazon 退件（E999）时，「原样重发」重发的是同一份坏字节，
+    重发多少次都注定失败。workflow_dispatch 的 confirm=RESEND-<date> 是现成入口，
+    但它只会走进 resend；这里用私有仓的一个请求文件把该期改判成重建，
+    好处是不用改 deliver.yml（改 workflow 文件需要令牌带 workflow scope），
+    到期即失效（只认与本文件 date 相同的那一期），不会误伤别的期号。
+    """
+    try:
+        data = json.loads(REBUILD_REQUEST.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if str(data.get("date", "")).strip() != date_text:
+        return None
+    return str(data.get("reason", "") or "rebuild-request")
+
+
 def cmd_prepare(args) -> int:
     date_text = args.date or today()
     issue_file_existed = issue_path(date_text).exists()
     issue = load_issue(date_text)
-    issue["mode"] = args.mode
+    mode = args.mode
+    _rq = rebuild_requested(date_text)
+    if _rq and mode != "test":
+        print("rebuild-request: %s → 本期改判为重出成品（原 mode=%s）" % (_rq, mode))
+        mode = "rebuild"
+    issue["mode"] = mode
 
     override = DATA / "window_override.json"
     candidate_window = None
@@ -174,13 +202,21 @@ def cmd_prepare(args) -> int:
     has_artifact = bool(issue.get("artifact", {}).get("ready") or remote_epubs)
     send_status = issue.get("send", {}).get("status", "new")
     ledger_done = issue.get("ledger", {}).get("status") == "done"
-    explicit_resend = args.mode == "resend"
+    explicit_resend = mode == "resend"
+    explicit_rebuild = mode == "rebuild"
 
     action = "build"
     resend = "false"
     repair_ledger = "false"
 
     if args.test:
+        action = "build"
+    elif explicit_rebuild:
+        # 2027-01-02：成品本身有问题时必须能重建。
+        # 那天 Amazon 侧把整本判成 E999（样式表过大），而「原样重发」重发的是同一份坏字节，
+        # 重发多少次都注定失败；旧逻辑里 has_artifact=True 一律走 resend，等于把坏成品锁死。
+        # 因此新增 rebuild 模式：明确忽略既有 artifact 与 sent 状态，重新出书
+        # （窗口沿用期号锁，不重新选题），产出覆盖同一 Release tag（上传用 --clobber）。
         action = "build"
     elif has_artifact:
         if explicit_resend:
@@ -196,7 +232,7 @@ def cmd_prepare(args) -> int:
             action = "resend"
             resend = "true"
 
-    issue["decision"] = {"action": action, "at": time.time(), "reason": args.mode}
+    issue["decision"] = {"action": action, "at": time.time(), "reason": mode}
     save_issue(issue)
 
     values = {
@@ -301,7 +337,8 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("prepare")
     p.add_argument("--date")
-    p.add_argument("--mode", default="auto", choices=["auto", "resend", "manual", "test"])
+    p.add_argument("--mode", default="auto",
+                   choices=["auto", "resend", "manual", "test", "rebuild"])
     p.add_argument("--test", action="store_true")
     p.set_defaults(func=cmd_prepare)
 

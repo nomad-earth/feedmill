@@ -100,6 +100,67 @@ class IssueStoreTest(unittest.TestCase):
         values = self.run_cli("prepare", "--date", "2026-12-18", "--mode", "test", "--test")
         self.assertEqual(values["action"], "build")
 
+    def test_rebuild_overrides_locked_artifact_and_sent_status(self):
+        """2027-01-02：成品被 Amazon 退件（E999）时必须能重建，不能锁死在 resend。"""
+        date = "2027-01-02"
+        (self.data / "window_override.json").write_text(json.dumps({
+            "start": 10.0, "end": 20.0, "days": 1.0
+        }), encoding="utf-8")
+        self.run_cli("prepare", "--date", date, "--mode", "auto")
+
+        books = self.data / "books"
+        books.mkdir()
+        epub = books / "daily.epub"
+        epub.write_bytes(b"EPUB" + b"0" * 200000)
+        self.run_cli("mark-built", "--date", date, "--files", str(epub))
+        self.run_cli("mark-send", "--date", date, "--status", "sent")
+        self.run_cli("mark-ledger", "--date", date, "--ok")
+
+        # 常规路径：已送达且记账完成 → 跳过，不允许重出
+        self.assertEqual(self.run_cli("prepare", "--date", date, "--mode", "auto")["action"], "skip")
+        # 原样重发：复用既有成品（这正是坏成品锁死的那条路）
+        self.assertEqual(self.run_cli("prepare", "--date", date, "--mode", "resend")["action"], "resend")
+        # 重建：忽略 artifact 与 sent，重新出书，窗口仍沿用期号锁
+        values = self.run_cli("prepare", "--date", date, "--mode", "rebuild")
+        self.assertEqual(values["action"], "build")
+        self.assertEqual(values["reuse"], "false")
+        issue = json.loads((self.data / "issues" / f"{date}.json").read_text())
+        self.assertEqual(issue["window"]["start"], 10.0)
+        self.assertEqual(issue["window"]["end"], 20.0)
+
+    def test_rebuild_request_file_flips_resend_into_rebuild(self):
+        """私有仓 rebuild-request.json 指名某期 → 走 confirm=RESEND 也会被改判成重建。"""
+        date = "2027-01-02"
+        (self.data / "window_override.json").write_text(json.dumps({
+            "start": 5.0, "end": 15.0, "days": 1.0
+        }), encoding="utf-8")
+        self.run_cli("prepare", "--date", date, "--mode", "auto")
+
+        books = self.data / "books"
+        books.mkdir()
+        epub = books / "daily.epub"
+        epub.write_bytes(b"EPUB" + b"0" * 200000)
+        self.run_cli("mark-built", "--date", date, "--files", str(epub))
+        self.run_cli("mark-send", "--date", date, "--status", "sent")
+        self.run_cli("mark-ledger", "--date", date, "--ok")
+
+        # 没有请求文件：重发通道仍是 resend（坏成品锁死的那条路）
+        self.assertEqual(self.run_cli("prepare", "--date", date, "--mode", "resend")["action"], "resend")
+
+        (self.data / "rebuild-request.json").write_text(json.dumps({
+            "date": date, "reason": "E999 退件，成品不可复用"
+        }), encoding="utf-8")
+        values = self.run_cli("prepare", "--date", date, "--mode", "resend")
+        self.assertEqual(values["action"], "build")
+        self.assertEqual(values["reuse"], "false")
+
+        # 只认请求文件里那一期，别的期号不受影响
+        other = self.run_cli("prepare", "--date", "2027-01-03", "--mode", "auto")
+        self.assertEqual(other["action"], "build")  # 新期本来就是 build
+        issue = json.loads((self.data / "issues" / f"{date}.json").read_text())
+        self.assertEqual(issue["window"]["start"], 5.0)
+        self.assertEqual(issue["decision"]["reason"], "rebuild")
+
 
 if __name__ == "__main__":
     unittest.main()
