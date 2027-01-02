@@ -108,3 +108,26 @@ class SplitIndexContinuationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SplitPartUidTest(unittest.TestCase):
+    """每册的 dtb:uid 必须与 dc:identifier 逐字相同（EPUB2 硬要求）。
+
+    2027-01-02 分册第一次真跑，三册全部被 assert S7 判错——OPF 写 urn:uuid:…、NCX 写
+    不带前缀的 ke-split2-…，且两处各调一次 _stamp()。投递已发出去，但 Action 判失败、
+    记账被跳过。这条守住「分册产物必须自己过得去断言」。
+    """
+
+    def test_each_part_passes_structural_assert(self):
+        import tempfile
+        from scripts import assert_rules as ar
+        specs = [(f, ["feed_%d/index_u7.html" % f]) for f in range(19)]
+        book = _build_book(specs, 100)
+        parts = cs._split_epub(book)
+        self.assertIsNotNone(parts)
+        tmp = tempfile.mkdtemp()
+        for k, _n, _p, blob, _l, _r in parts:
+            path = posixpath.join(tmp, "part%d.epub" % k)
+            with open(path, "wb") as f:
+                f.write(blob)
+            issues = [i for i in ar.check_epub(path) if i[1] == "error"]
+            self.assertEqual(issues, [], "第 %d 册断言报错：%r" % (k, issues))

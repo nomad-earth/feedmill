@@ -1030,14 +1030,18 @@ def _split_epub(data, max_pages=SPLIT_MAX_PAGES):
             _tot = _cjk + _latin
             part_ratio = (float(_cjk) / _tot) if _tot else 1.0
             part_lang = "en" if (_tot >= LANG_MIN_CHARS and part_ratio < LANG_CJK_THRESHOLD) else "zh"
+            # 册的唯一标识只算一次，OPF 与 NCX 必须逐字相同：EPUB2 要求 NCX 的
+            # dtb:uid 等于 dc:identifier。原先两处各自调 _stamp() 且一处带 urn:uuid:
+            # 前缀、一处不带，S7 断言必挂（2027-01-02 分册第一次真跑就撞上了）。
+            _uid = "urn:uuid:ke-split2-%s-%d" % (_stamp(), k + 1)
             newopf = ('<?xml version="1.0" encoding="utf-8"?>\n'
                       '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">\n'
                       '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
-                      '<dc:identifier id="uid">urn:uuid:ke-split2-%s-%d</dc:identifier>'
+                      '<dc:identifier id="uid">%s</dc:identifier>'
                       '<dc:title>%s 第 %d 册</dc:title><dc:language>%s</dc:language>'
                       '<dc:creator>KindleEar</dc:creator>%s</metadata>\n'
                       '<manifest>%s</manifest>\n<spine toc="ncx">%s</spine>\n</package>'
-                      % (_stamp(), k + 1, _html.escape(stem_title), k + 1, part_lang,
+                      % (_uid, _html.escape(stem_title), k + 1, part_lang,
                          ('<meta name="cover" content="%s"/>' % cover_new) if cover_new else '',
                          "".join(man), "".join(refs)))
 
@@ -1055,10 +1059,10 @@ def _split_epub(data, max_pages=SPLIT_MAX_PAGES):
                            '<content src="%s"/>%s</navPoint>' % (i, po - len(arts), _html.escape(nm), fh, "".join(sub)))
             newncx = ('<?xml version="1.0" encoding="utf-8"?>\n'
                       '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
-                      '<head><meta name="dtb:uid" content="ke-split2-%s-%d"/>'
+                      '<head><meta name="dtb:uid" content="%s"/>'
                       '<meta name="dtb:depth" content="3"/></head>'
                       '<docTitle><text>第 %d 册</text></docTitle><navMap>%s</navMap></ncx>'
-                      % (_stamp(), k + 1, k + 1, "".join(pts))).encode("utf-8")
+                      % (_uid, k + 1, "".join(pts))).encode("utf-8")
 
             tmap = dict(zmap)
             tmap[opf_path] = newopf.encode("utf-8")
