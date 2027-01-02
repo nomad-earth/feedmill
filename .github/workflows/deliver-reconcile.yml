@@ -1,0 +1,64 @@
+name: deliver-reconcile
+
+# 2027-01-02：投递链两个缺口的兜底，只做编排，不动 deliver.yml 的 26KB 主体。
+#
+# 1) 记账被 assert 连坐：那期三册全部 Delivered（Amazon 侧可见），但 assert[S7]
+#    在投递之后报红，GitHub 默认的 success() 语义把 19～24 步（恢复清单/记账/推账本/
+#    写成功日期）整段跳过——书到了手上、账上却等于没发，下次可能重复投递。
+# 2) 失败不自动重试：一天只有外部定时器打一次，06:49 失败后到 10:07 没有第二次运行，
+#    当天直接静默，靠人工补发。
+#
+# 判定与执行都在 scripts/reconcile_after_failure.py（带 7 项单测）：
+#   sent 且账本没落 → 用同一支 ledger_after.py 补记并推回私有仓；
+#   确实没发出去、无 inflight 锁、自动重派未超 3 次 → 等 15 分钟后重派一次。
+# 已发出的书一律不重派。
+
+on:
+  workflow_run:
+    workflows: ["kindle-daily-deliver"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deliver-reconcile
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+      SYNC_REPO: ${{ secrets.SYNC_REPO }}
+    steps:
+      - name: 取公开仓脚本
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.workflow_run.head_repository.full_name }}
+          ref: ${{ github.event.workflow_run.head_branch }}
+          fetch-depth: 1
+
+      - name: 取私有仓数据（账本 / 期号状态 / 锁）
+        run: git clone --depth 1 "https://x-access-token:${SYNC_TOKEN}@github.com/${SYNC_REPO}.git" work
+
+      - name: 判定该补哪一半
+        id: plan
+        run: python3 scripts/reconcile_after_failure.py plan --private work >> "$GITHUB_OUTPUT"
+
+      - name: 补记账（已发出但账本没落）
+        if: steps.plan.outputs.plan == 'ledger'
+        run: python3 scripts/reconcile_after_failure.py ledger --private work --date "${{ steps.plan.outputs.date }}"
+
+      - name: 预约重派（确认没发出去）
+        if: steps.plan.outputs.plan == 'retry'
+        run: python3 scripts/reconcile_after_failure.py retry --private work --date "${{ steps.plan.outputs.date }}"
+
+      - name: 摘要
+        if: always()
+        run: |
+          echo "plan=${{ steps.plan.outputs.plan }}"
+          echo "reason=${{ steps.plan.outputs.reason }}"
+          echo "attempts=${{ steps.plan.outputs.attempts }}"
