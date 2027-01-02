@@ -11,7 +11,7 @@
 按当日去重），只负责「有没有人再去看一眼」，三类护栏都在这里：
   1. 冷却：距上一次投递运行开始不足 SENTINEL_MIN_GAP_MIN 分钟 → 不补；
   2. 上限：今天已经失败 SENTINEL_MAX_FAILS 次 → 停止自动重试，只留告警（防止无脑烧分钟）；
-  3. 让位：今天已经有运行在排队/在跑、或跨仓锁未超时 → 不补。
+  3. 让位：今天已经有运行在排队/在跑、或跳仓锁未超时 → 不补。
 
 每条决策都会打一行 ::notice::（title=sentinel），运行页上不用登录也能看到这次是
 「已送达跳过」还是「补投了一次」，这也是这条链的自证方式。
@@ -118,7 +118,7 @@ def main():
         if succ == today:
             say("今天已送达（%s），不补" % succ)
             return 0
-        say("今天尚未送达：last-success=%r" % (succ or "空《))
+        say("今天尚未送达：last-success=%r" % (succ or "空"))
 
         # 私有仓的跳仓锁：有活锁就不揉和（TTL 150 分钟，与 inflight_lock 一致）
         lock = _priv_text(priv, "locks/inflight-%s.json" % today, stoken)
