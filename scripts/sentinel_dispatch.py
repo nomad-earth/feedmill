@@ -11,7 +11,10 @@
 按当日去重），只负责「有没有人再去看一眼」，三类护栏都在这里：
   1. 冷却：距上一次投递运行开始不足 SENTINEL_MIN_GAP_MIN 分钟 → 不补；
   2. 上限：今天已经失败 SENTINEL_MAX_FAILS 次 → 停止自动重试，只留告警（防止无脑烧分钟）；
-  3. 让位：今天已经有运行在排队/在跑 → 不补。
+  3. 让位：今天已经有运行在排队/在跑、或跨仓锁未超时 → 不补。
+
+每条决策都会打一行 ::notice::（title=sentinel），运行页上不用登录也能看到这次是
+「已送达跳过」还是「补投了一次」，这也是这条链的自证方式。
 
 环境变量：
   SYNC_TOKEN       读写私有数据仓（跟 capture 其它步骤同一个）
@@ -36,6 +39,13 @@ import urllib.request
 
 API = "https://api.github.com"
 TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def say(msg, notice=True):
+    """打印决策，同时上一条 ::notice:: 注解（运行页无登录也能核对）。"""
+    print("[sentinel] " + msg)
+    if notice:
+        print("::notice title=sentinel::" + msg.replace("\n", " ")[:400])
 
 
 def _req(url, token, method="GET", data=None, tries=2):
@@ -81,7 +91,6 @@ def _tail_reason(repo, token, limit=400):
 
 
 def main():
-    tag = "[sentinel]"
     try:
         priv = os.environ.get("SYNC_REPO", "").strip()
         stoken = os.environ.get("SYNC_TOKEN", "").strip()
@@ -93,24 +102,25 @@ def main():
         dry = os.environ.get("SENTINEL_DRY_RUN", "") == "1"
 
         if not (priv and stoken and gtoken and repo):
-            print("%s 缺环境变量（SYNC_REPO/SYNC_TOKEN/GITHUB_TOKEN/GITHUB_REPOSITORY），跳过" % tag)
+            say("缺环境变量（SYNC_REPO/SYNC_TOKEN/GITHUB_TOKEN/GITHUB_REPOSITORY），跳过")
             return 0
 
         now = datetime.datetime.now(TZ)
         today = now.strftime("%Y-%m-%d")
-        print("%s 北京时间 %s 现在判定" % (tag, now.strftime("%Y-%m-%d %H:%M")))
+        say("北京时间 %s 开始判定（数据仓=%s，令牌已注入）"
+            % (now.strftime("%Y-%m-%d %H:%M"), priv))
 
         if now.hour < 6:
-            print("%s 未到投递点（<06:00），不补" % tag)
+            say("未到投递点（<06:00），不补")
             return 0
 
         succ = (_priv_text(priv, "logs/last-success-date.txt", stoken) or "").strip()
         if succ == today:
-            print("%s 今天已送达（%s），不补" % (tag, succ))
+            say("今天已送达（%s），不补" % succ)
             return 0
-        print("%s 今天尚未送达：last-success=%r" % (tag, succ or "空"))
+        say("今天尚未送达：last-success=%r" % (succ or "空《))
 
-        # 私有仓的跨仓锁：有活锁就不掺和（TTL 150 分钟，与 inflight_lock 一致）
+        # 私有仓的跳仓锁：有活锁就不揉和（TTL 150 分钟，与 inflight_lock 一致）
         lock = _priv_text(priv, "locks/inflight-%s.json" % today, stoken)
         if lock:
             started = ""
@@ -122,14 +132,14 @@ def main():
             except Exception:
                 age = 999
             if age < 150:
-                print("%s 投递锁被占用（%s 起，%.0f 分钟前），不补" % (tag, started, age))
+                say("投递锁被占用（%s 起，%.0f 分钟前），不补" % (started, age))
                 return 0
 
         # 本仓 deliver 今天的运行状况
         code, body = _req("%s/repos/%s/actions/workflows/%s/runs?per_page=30"
                           % (API, repo, wf), gtoken)
         if code != 200:
-            print("%s 读不到本仓投递运行列表（HTTP %s），为免重复不补" % (tag, code))
+            say("读不到本仓投递运行列表（HTTP %s），为免重复不补" % code)
             return 0
         runs = body.get("workflow_runs") or []
         today_runs, fails, latest = [], 0, None
@@ -149,43 +159,45 @@ def main():
             if latest is None and r.get("created_at"):
                 latest = r
         for r in runs:
-            if (r.get("status") or "") in ("queued", "in_progress", "pending", "waiting", "requested"):
-                print("%s 已有运行在排队/在跑（id=%s），不补" % (tag, r.get("id")))
+            if (r.get("status") or "") in ("queued", "in_progress", "pending",
+                                           "waiting", "requested"):
+                say("已有运行在排队/在跑（id=%s），不补" % r.get("id"))
                 return 0
 
         if latest:
             try:
-                t0 = datetime.datetime.strptime(latest["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                t0 = datetime.datetime.strptime(latest["created_at"],
+                                                "%Y-%m-%dT%H:%M:%SZ").replace(
                     tzinfo=datetime.timezone.utc)
                 mins = (datetime.datetime.now(datetime.timezone.utc) - t0).total_seconds() / 60.0
             except Exception:
                 mins = 999
             if mins < gap_min:
-                print("%s 距上次运行仅 %.0f 分钟（冷却 %d 分钟），不补" % (tag, mins, gap_min))
+                say("距上次运行仅 %.0f 分钟（冷却 %d 分钟），不补" % (mins, gap_min))
                 return 0
-        print("%s 今天投递运行 %d 次，其中失败 %d 次" % (tag, len(today_runs), fails))
+        say("今天投递运行 %d 次，其中失败 %d 次" % (len(today_runs), fails))
         if fails >= max_fails:
-            print("::warning::%s 今天已失败 %d 次（上限 %d），停止自动重试；请人工看原因：%s"
-                  % (tag, fails, max_fails, _tail_reason(priv, stoken)))
+            say("今天已失败 %d 次（上限 %d），停止自动重试；请人工看原因：%s"
+                % (fails, max_fails, _tail_reason(priv, stoken)))
             return 0
 
         reason = _tail_reason(priv, stoken)
         if reason:
-            print("%s 上次失败原因（日志尾部）：%s" % (tag, reason))
+            say("上次失败原因（投递日志尾部）：%s" % reason, notice=False)
 
         if dry:
-            print("%s DRY-RUN：本该 dispatch %s" % (tag, wf))
+            say("DRY-RUN：本该 dispatch %s" % wf)
             return 0
 
         code, body = _req("%s/repos/%s/actions/workflows/%s/dispatches" % (API, repo, wf),
                           gtoken, method="POST", data={"ref": "main"})
         if code in (204, 201, 200):
-            print("%s 已 dispatch %s（今天未送达，第 %d 次补投）" % (tag, wf, fails + 1))
+            say("已 dispatch %s（今天未送达，第 %d 次补投）" % (wf, fails + 1))
         else:
-            print("::warning::%s dispatch 失败 HTTP %s %s" % (tag, code, str(body)[:200]))
+            say("dispatch 失败 HTTP %s %s" % (code, str(body)[:200]))
         return 0
     except Exception as e:
-        print("%s 异常但吞掉：%r" % (tag, e))
+        say("异常但吞掉：%r" % e)
         return 0
 
 
