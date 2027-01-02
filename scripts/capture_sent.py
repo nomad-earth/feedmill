@@ -285,32 +285,34 @@ def _fix_css(text):
     return text, n
 
 
-# ---------------------------------------------------------------- CSS 整表降级
-# 2027-01-02 事故（E999 - Send to Kindle Internal Error，每日资讯(2027-01-02_08-36).epub）：
-# KindleEar 出书会把页面里出现过的所有 class 全量写进 stylesheet.css，其中约三分之二
-# 是死规则。归因表 docs/playbooks/kindle-delivery-failure-atlas.md 的定案是：
-#   样式表 368KB / 3455 条规则（2191 条死规则）→ 转换器内部崩溃 E999；
-#   同一册仅把样式表换成约 418 字节的基础表 → Delivered。
+# ---------------------------------------------------------- CSS 瘦身（E999 修复）
+# 2027-01-02 事故：每日资讯(2027-01-02_08-36).epub 被 Amazon 判
+#   E999 - Send to Kindle Internal Error（退信 09:22 实收）。
+# 归因（docs/playbooks/kindle-delivery-failure-atlas.md）：KindleEar 出书把页面里
+# 出现过的所有 class 全量写进 stylesheet.css，其中约三分之二是从没被用过的死规则；
+# 样式表 368KB / 3455 条规则时转换器内部崩 E999，同一册仅把样式表换掉就 Delivered。
 # 已验证可通过区间：死规则 0 且整表 ≤ 209,605 字节。
-# 先前这里只做「flex/grid 改 block」的逐条降级，样式表体积一点没动 —— 也就是说
-# 12-20 验证过的「换基础表」从来没进代码。本次改成：发信前把书里每一个 .css
-# 整表换成下面这份基础表（不再看体积阈值，也不保留任何源站 class 规则），
-# 并把瘦身前的字节/规则/死规则数写进体检报告，失败时可回溯、可自证。
-BASE_CSS = """body { font-family: serif; line-height: 1.45; margin: 0 4%; }
-p { margin: 0 0 0.6em 0; text-align: justify; }
-h1, h2, h3, h4 { line-height: 1.25; margin: 0.8em 0 0.4em 0; page-break-after: avoid; }
-h1 { font-size: 1.35em; }
-h2 { font-size: 1.2em; }
-h3 { font-size: 1.05em; }
-ul, ol { margin: 0.3em 0 0.6em 1.2em; padding: 0; }
-li { margin: 0 0 0.3em 0; }
-blockquote { margin: 0.5em 0 0.5em 1em; font-style: italic; }
+#
+# 公开仓这份脚本此前只有「flex/grid 改 block」的逐条降级，样式表体积一点没动 ——
+# 也就是说 12-20 在私有仓验证过、且一直在私仓生效的 _slim_css 从来没进公开仓，
+# 而每日投递跑的正是公开仓这一份。本次把私仓那版搬过来（同一阈值、同一策略）：
+#   超过 48KB 才动手；只丢纯 .calibreN 逐元素规则（327KB 里约 3000/3449 条），
+#   保留 .calibre_navbar 这类有语义的规则，再把 BASE_CSS 兜在最前面；
+#   裁完仍超阈值就退回 BASE_CSS。
+# 为什么不做「一律换成 BASE_CSS」：2026-12-20 试过整表替换，按钮条、字号层级、
+# 分隔线全没了，读者一眼看出排版变粗糙（私仓 _slim_css 注释里记着这次返工）。
+# 同时把瘦身前的字节/规则/死规则数写进体检报告，失败时可回溯、可自证。
+CSS_SLIM_LIMIT = 48 * 1024
+
+BASE_CSS = """body { margin: 0 0.35em; padding: 0; font-size: 1em; line-height: 1.5; }
+p { margin: 0.35em 0; text-indent: 0; }
+h1, h2, h3 { margin: 0.6em 0 0.3em; font-weight: bold; }
+h2 { font-size: 1.1em; }
+a { color: inherit; text-decoration: underline; }
+div { margin: 0; padding: 0; }
 img { max-width: 100%; height: auto; }
-hr { border: 0; border-top: 1px solid #999; margin: 0.8em 0; }
-table { border-collapse: collapse; width: 100%; }
-th, td { border: 1px solid #999; padding: 2px 4px; vertical-align: top; }
-pre { white-space: pre-wrap; }
-a { color: inherit; text-decoration: none; }
+ul, ol { margin: 0.3em 0 0.3em 1.2em; }
+hr { border: 0; border-top: 1px solid #999; margin: 0.6em 0; }
 """
 
 BASE_CSS_BYTES = len(BASE_CSS.encode("utf-8"))
@@ -334,30 +336,38 @@ def _css_audit(css_text, used_classes):
     return rules, dead
 
 
-_STYLE_BLK = re.compile(r"<style[^>]*>(.*?)</style>", re.S | re.I)
+def _slim_css(text):
+    """超阈值的样式表：丢掉逐元素的 .calibreN 规则，保留其余语义规则。
 
-
-def _trim_inline_styles(html, limit=512):
-    """删掉页面内联 <style> 里的大块规则（>limit 字节），只留空标签。
-
-    源站会把整站样式表塞进每个页面 head，属于同一件事的另一个入口：
-    class 规则再多，最后都汇到转换器手里。基础表已经接管排版，这里只清体积。
+    返回瘦身后的文本；不需要瘦身（≤ CSS_SLIM_LIMIT）时返回 None。
+    策略与私仓 scripts/capture_sent.py 的 _slim_css 一致（2026-12-20 定案）。
     """
-    removed = 0
-
-    def sub(m):
-        nonlocal removed
-        size = len(m.group(1).encode("utf-8"))
-        if size > limit:
-            removed += size
-            return "<style></style>"
-        return m.group(0)
-
-    return _STYLE_BLK.sub(sub, html), removed
+    try:
+        if len(text.encode("utf-8")) <= CSS_SLIM_LIMIT:
+            return None
+    except Exception:
+        return None
+    try:
+        rules = re.findall(r"([^{}]+)\{([^{}]*)\}", text)
+        keep = []
+        for sel, body in rules:
+            sel = " ".join(sel.split())
+            if not sel or sel.startswith("@"):
+                continue
+            # 纯 .calibreN / .calibreN .calibreM 这类逐元素规则丢掉
+            if re.fullmatch(r"(?:\.calibre\d+)(?:\s+.calibre\d+)*", sel):
+                continue
+            keep.append(sel + "{" + " ".join(body.split()) + "}")
+        slim = BASE_CSS + "\n" + "\n".join(keep)
+        if len(slim.encode("utf-8")) > CSS_SLIM_LIMIT:
+            return BASE_CSS
+        return slim
+    except Exception:
+        return BASE_CSS
 
 
 def _slim_css_entries(zin, names, new_data, used_classes):
-    """把书里每个 .css 整表换成 BASE_CSS，返回统计列表（写进体检报告）。"""
+    """对书里每个 .css 做瘦身，返回统计列表（写进体检报告）。"""
     stats = []
     for n in names:
         if not n.lower().endswith(".css"):
@@ -367,12 +377,16 @@ def _slim_css_entries(zin, names, new_data, used_classes):
         except Exception:
             continue
         rules, dead = _css_audit(s, used_classes)
-        new_data[n] = BASE_CSS.encode("utf-8")
+        before = len(s.encode("utf-8"))
+        slim = _slim_css(s)
+        if slim:
+            new_data[n] = slim.encode("utf-8")
         stats.append({"file": n,
-                      "before_bytes": len(s.encode("utf-8")),
+                      "before_bytes": before,
+                      "after_bytes": len(slim.encode("utf-8")) if slim else before,
                       "rules": rules,
                       "dead_rules": dead,
-                      "after_bytes": BASE_CSS_BYTES})
+                      "slimmed": bool(slim)})
     return stats
 
 
@@ -501,7 +515,6 @@ def fix_epub_bytes(data):
         css_fixed = 0
         xml_reverted = 0
         rebuilt = 0
-        inline_css_removed = 0
         used_classes = set()
         for i in infos:
             n = i.filename
@@ -516,14 +529,12 @@ def fix_epub_bytes(data):
                     viewport_fixed += k
                     h, u = _kindle_safe(h)
                     unsafe_tags += u
-                    h, isz = _trim_inline_styles(h)
-                    inline_css_removed += isz
                     h, m2 = _strip_ext_links(h)
                     links_removed += m2
                     enc = h.encode("utf-8")
                     try:
                         _ET.fromstring(enc)
-                        if k or m2 or u or isz:
+                        if k or m2 or u:
                             new_data[n] = enc
                     except Exception:
                         # 改完或本来就坏：先尝试保文字重包，救不回来再退回原文
@@ -539,7 +550,6 @@ def fix_epub_bytes(data):
         report["viewport_removed"] = viewport_fixed
         report["ext_links_removed"] = links_removed
         report["unsafe_tags_removed"] = unsafe_tags
-        report["inline_css_removed_bytes"] = inline_css_removed
         report["pages_rebuilt"] = rebuilt
         report["xml_reverted"] = xml_reverted
         report["items"] = len(infos)
@@ -561,6 +571,7 @@ def fix_epub_bytes(data):
         report["css_bytes_after"] = sum(c["after_bytes"] for c in css_stats)
         report["css_rules_before"] = sum(c["rules"] for c in css_stats)
         report["css_dead_rules_before"] = sum(c["dead_rules"] for c in css_stats)
+        report["css_slimmed_files"] = [c["file"] for c in css_stats if c["slimmed"]]
         report["css_classes_used"] = len(used_classes)
 
         out = io.BytesIO()
