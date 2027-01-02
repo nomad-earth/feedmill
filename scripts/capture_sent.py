@@ -285,6 +285,97 @@ def _fix_css(text):
     return text, n
 
 
+# ---------------------------------------------------------------- CSS 整表降级
+# 2027-01-02 事故（E999 - Send to Kindle Internal Error，每日资讯(2027-01-02_08-36).epub）：
+# KindleEar 出书会把页面里出现过的所有 class 全量写进 stylesheet.css，其中约三分之二
+# 是死规则。归因表 docs/playbooks/kindle-delivery-failure-atlas.md 的定案是：
+#   样式表 368KB / 3455 条规则（2191 条死规则）→ 转换器内部崩溃 E999；
+#   同一册仅把样式表换成约 418 字节的基础表 → Delivered。
+# 已验证可通过区间：死规则 0 且整表 ≤ 209,605 字节。
+# 先前这里只做「flex/grid 改 block」的逐条降级，样式表体积一点没动 —— 也就是说
+# 12-20 验证过的「换基础表」从来没进代码。本次改成：发信前把书里每一个 .css
+# 整表换成下面这份基础表（不再看体积阈值，也不保留任何源站 class 规则），
+# 并把瘦身前的字节/规则/死规则数写进体检报告，失败时可回溯、可自证。
+BASE_CSS = """body { font-family: serif; line-height: 1.45; margin: 0 4%; }
+p { margin: 0 0 0.6em 0; text-align: justify; }
+h1, h2, h3, h4 { line-height: 1.25; margin: 0.8em 0 0.4em 0; page-break-after: avoid; }
+h1 { font-size: 1.35em; }
+h2 { font-size: 1.2em; }
+h3 { font-size: 1.05em; }
+ul, ol { margin: 0.3em 0 0.6em 1.2em; padding: 0; }
+li { margin: 0 0 0.3em 0; }
+blockquote { margin: 0.5em 0 0.5em 1em; font-style: italic; }
+img { max-width: 100%; height: auto; }
+hr { border: 0; border-top: 1px solid #999; margin: 0.8em 0; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid #999; padding: 2px 4px; vertical-align: top; }
+pre { white-space: pre-wrap; }
+a { color: inherit; text-decoration: none; }
+"""
+
+BASE_CSS_BYTES = len(BASE_CSS.encode("utf-8"))
+
+_SEL_RE = re.compile(r"([^{}]+)\{")
+_CLS_RE = re.compile(r"\.([A-Za-z_][-\w]*)")
+
+
+def _css_audit(css_text, used_classes):
+    """数一份 CSS 的规则数/死规则数（死规则 = 选择器里的 class 书里根本没用过）。"""
+    rules = 0
+    dead = 0
+    for sel in _SEL_RE.findall(css_text or ""):
+        sel = sel.strip()
+        if not sel or sel.startswith("@"):
+            continue
+        rules += 1
+        cls = _CLS_RE.findall(sel)
+        if cls and not any(c in used_classes for c in cls):
+            dead += 1
+    return rules, dead
+
+
+_STYLE_BLK = re.compile(r"<style[^>]*>(.*?)</style>", re.S | re.I)
+
+
+def _trim_inline_styles(html, limit=512):
+    """删掉页面内联 <style> 里的大块规则（>limit 字节），只留空标签。
+
+    源站会把整站样式表塞进每个页面 head，属于同一件事的另一个入口：
+    class 规则再多，最后都汇到转换器手里。基础表已经接管排版，这里只清体积。
+    """
+    removed = 0
+
+    def sub(m):
+        nonlocal removed
+        size = len(m.group(1).encode("utf-8"))
+        if size > limit:
+            removed += size
+            return "<style></style>"
+        return m.group(0)
+
+    return _STYLE_BLK.sub(sub, html), removed
+
+
+def _slim_css_entries(zin, names, new_data, used_classes):
+    """把书里每个 .css 整表换成 BASE_CSS，返回统计列表（写进体检报告）。"""
+    stats = []
+    for n in names:
+        if not n.lower().endswith(".css"):
+            continue
+        try:
+            s = zin.read(n).decode("utf-8", "replace")
+        except Exception:
+            continue
+        rules, dead = _css_audit(s, used_classes)
+        new_data[n] = BASE_CSS.encode("utf-8")
+        stats.append({"file": n,
+                      "before_bytes": len(s.encode("utf-8")),
+                      "rules": rules,
+                      "dead_rules": dead,
+                      "after_bytes": BASE_CSS_BYTES})
+    return stats
+
+
 def _strip_ext_links(html):
     """把指向站外的 <a> 去掉、保留可见文字。
 
@@ -410,6 +501,8 @@ def fix_epub_bytes(data):
         css_fixed = 0
         xml_reverted = 0
         rebuilt = 0
+        inline_css_removed = 0
+        used_classes = set()
         for i in infos:
             n = i.filename
             if n == opf_path or n.endswith("/"):
@@ -417,16 +510,20 @@ def fix_epub_bytes(data):
             if n.lower().endswith((".xhtml", ".html", ".htm")):
                 try:
                     h = zin.read(n).decode("utf-8", "replace")
+                    for attr in re.findall(r'class="([^"]*)"', h):
+                        used_classes.update(attr.split())
                     h, k = re.subn(r'<meta\s[^>]*name="viewport"[^>]*/?\s*>', "", h, flags=re.I)
                     viewport_fixed += k
                     h, u = _kindle_safe(h)
                     unsafe_tags += u
+                    h, isz = _trim_inline_styles(h)
+                    inline_css_removed += isz
                     h, m2 = _strip_ext_links(h)
                     links_removed += m2
                     enc = h.encode("utf-8")
                     try:
                         _ET.fromstring(enc)
-                        if k or m2 or u:
+                        if k or m2 or u or isz:
                             new_data[n] = enc
                     except Exception:
                         # 改完或本来就坏：先尝试保文字重包，救不回来再退回原文
@@ -442,24 +539,29 @@ def fix_epub_bytes(data):
         report["viewport_removed"] = viewport_fixed
         report["ext_links_removed"] = links_removed
         report["unsafe_tags_removed"] = unsafe_tags
+        report["inline_css_removed_bytes"] = inline_css_removed
         report["pages_rebuilt"] = rebuilt
         report["xml_reverted"] = xml_reverted
         report["items"] = len(infos)
         report["images"] = len([n for n in names
                                 if n.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".svg"))])
 
-        # CSS 降级：flex/grid/fixed 是 E013 的常见来源，统一改成 block/static
-        for n in names:
-            if n.lower().endswith(".css"):
-                try:
-                    s = zin.read(n).decode("utf-8", "replace")
-                    s2, kk = _fix_css(s)
-                    if kk:
-                        new_data[n] = s2.encode("utf-8")
-                        css_fixed += kk
-                except Exception:
-                    pass
+        # CSS 整表降级（2027-01-02 E999 修复）：换成 BASE_CSS，死规则归零。
+        # 原先的逐条 flex/grid→block 降级已被整表替换覆盖，css_fixed 保留为 0
+        # 只是为了 demo_build 等调用方还能读到这个字段。
+        try:
+            css_stats = _slim_css_entries(zin, names, new_data, used_classes)
+        except Exception as _e:
+            css_stats = []
+            report["css_error"] = "%s: %s" % (type(_e).__name__, str(_e)[:60])
         report["css_fixed"] = css_fixed
+        report["css_entries"] = len(css_stats)
+        report["css_files"] = [c["file"] for c in css_stats]
+        report["css_bytes_before"] = sum(c["before_bytes"] for c in css_stats)
+        report["css_bytes_after"] = sum(c["after_bytes"] for c in css_stats)
+        report["css_rules_before"] = sum(c["rules"] for c in css_stats)
+        report["css_dead_rules_before"] = sum(c["dead_rules"] for c in css_stats)
+        report["css_classes_used"] = len(used_classes)
 
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:

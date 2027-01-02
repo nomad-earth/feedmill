@@ -44,6 +44,11 @@ def main():
         "ext_links_removed": report.get("ext_links_removed", 0),
         "unsafe_tags_removed": report.get("unsafe_tags_removed", 0),
         "css_fixed": report.get("css_fixed", 0),
+        "css_files": report.get("css_files", []),
+        "css_bytes_before": report.get("css_bytes_before", 0),
+        "css_bytes_after": report.get("css_bytes_after", 0),
+        "css_rules_before": report.get("css_rules_before", 0),
+        "css_dead_rules_before": report.get("css_dead_rules_before", 0),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if args.report:
