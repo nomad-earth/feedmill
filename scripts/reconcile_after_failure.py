@@ -195,6 +195,9 @@ def cmd_retry(args):
         time.sleep(wait)
     n = _bump_counter(private, date)
     token, repo = os.environ.get("SYNC_TOKEN", ""), os.environ.get("SYNC_REPO", "")
+    # 派发用 workflow 自带的 github.token 更稳（SYNC_TOKEN 只保证 content 权限，
+    # 派发要 actions:write）；没给 DISPATCH_TOKEN 时退回 SYNC_TOKEN，失败只报 warning。
+    dispatch_token = os.environ.get("DISPATCH_TOKEN") or token
     public_repo = os.environ.get("GITHUB_REPOSITORY") or "nomad-earth/feedmill"
     _push_private(private, token, repo, ["data/reconcile"],
                   "reconcile: %s 第 %d 次自动重派" % (date, n))
@@ -202,7 +205,7 @@ def cmd_retry(args):
     req = urllib.request.Request(
         "https://api.github.com/repos/%s/actions/workflows/deliver.yml/dispatches" % public_repo,
         data=body, method="POST",
-        headers={"Authorization": "Bearer %s" % token,
+        headers={"Authorization": "Bearer %s" % dispatch_token,
                  "Accept": "application/vnd.github+json",
                  "Content-Type": "application/json"})
     try:
