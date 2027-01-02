@@ -12,6 +12,7 @@ name: deliver-reconcile
 #   sent 且账本没落 → 用同一支 ledger_after.py 补记并推回私有仓；
 #   确实没发出去、无 inflight 锁、自动重派未超 3 次 → 等 15 分钟后重派一次。
 # 已发出的书一律不重派。
+# 派发用本工作流自带的 github.token（需 actions:write）；SYNC_TOKEN 只保证 content 权限。
 
 on:
   workflow_run:
@@ -20,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: deliver-reconcile
@@ -54,6 +56,8 @@ jobs:
 
       - name: 预约重派（确认没发出去）
         if: steps.plan.outputs.plan == 'retry'
+        env:
+          DISPATCH_TOKEN: ${{ github.token }}
         run: python3 scripts/reconcile_after_failure.py retry --private work --date "${{ steps.plan.outputs.date }}"
 
       - name: 摘要
