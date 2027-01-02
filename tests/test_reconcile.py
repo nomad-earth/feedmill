@@ -92,5 +92,78 @@ class ReconcilePlanTest(unittest.TestCase):
         self.assertEqual(_run(self.priv, self.date)["plan"], "retry")
 
 
+def _load_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("raf", SCRIPT)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class DispatchRetryTest(unittest.TestCase):
+    """重派要两把令牌轮着试：github.token 缺 actions:write 时得退回 SYNC_TOKEN。"""
+
+    class _Resp:
+        status = 204
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _patch(self, m, fail_first):
+        import io
+        calls = []
+
+        def fake(req, timeout=30):
+            calls.append(req.get_header("Authorization"))
+            if fail_first and len(calls) == 1:
+                raise m.urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"no"))
+            return self._Resp()
+
+        m.urllib.request.urlopen = fake
+        return calls
+
+    def test_falls_back_to_second_token(self):
+        m = _load_module()
+        orig = m.urllib.request.urlopen
+        try:
+            calls = self._patch(m, True)
+            ok, detail = m._dispatch_retry("nomad-earth/feedmill", 1, ["t1", "t2"])
+        finally:
+            m.urllib.request.urlopen = orig
+        self.assertTrue(ok)
+        self.assertIn("第 2 把", detail)
+        self.assertEqual(len(calls), 2)
+
+    def test_all_tokens_fail_reports(self):
+        m = _load_module()
+        import io
+
+        def fake(req, timeout=30):
+            raise m.urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"x"))
+
+        orig = m.urllib.request.urlopen
+        m.urllib.request.urlopen = fake
+        try:
+            ok, detail = m._dispatch_retry("nomad-earth/feedmill", 1, ["t1", "t2"])
+        finally:
+            m.urllib.request.urlopen = orig
+        self.assertFalse(ok)
+        self.assertIn("404", detail)
+
+    def test_empty_and_duplicate_tokens_skipped(self):
+        m = _load_module()
+        orig = m.urllib.request.urlopen
+        try:
+            calls = self._patch(m, False)
+            ok, _ = m._dispatch_retry("nomad-earth/feedmill", 1, ["", "t1", "t1"])
+        finally:
+            m.urllib.request.urlopen = orig
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

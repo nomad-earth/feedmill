@@ -196,29 +196,42 @@ def cmd_retry(args):
         time.sleep(wait)
     n = _bump_counter(private, date)
     token, repo = os.environ.get("SYNC_TOKEN", ""), os.environ.get("SYNC_REPO", "")
-    # 派发用 workflow 自带的 github.token 更稳（SYNC_TOKEN 只保证 content 权限，
-    # 派发要 actions:write）；没给 DISPATCH_TOKEN 时退回 SYNC_TOKEN，失败只报 warning。
-    dispatch_token = os.environ.get("DISPATCH_TOKEN") or token
     public_repo = os.environ.get("GITHUB_REPOSITORY") or "nomad-earth/feedmill"
     _push_private(private, token, repo, ["data/reconcile"],
                   "reconcile: %s 第 %d 次自动重派" % (date, n))
+    # 派发要 actions:write，SYNC_TOKEN 一般只有 content 权限，所以两把令牌轮着试：
+    # 先用本工作流自带的 github.token，失败了再退回 SYNC_TOKEN。
+    ok, detail = _dispatch_retry(public_repo, n, [
+        os.environ.get("DISPATCH_TOKEN", ""), token])
+    if ok:
+        print("重派成功（第 %d 次）：%s" % (n, detail))
+        return 0
+    print("::warning::重派失败（第 %d 次）：%s" % (n, detail))
+    return 1
+
+
+def _dispatch_retry(public_repo, n, tokens):
+    """依次用候选令牌派发 deliver.yml，返回 (是否成功, 说明)。"""
+    seen, detail = set(), "没有可用令牌"
     body = json.dumps({"ref": "main"}).encode()
-    req = urllib.request.Request(
-        "https://api.github.com/repos/%s/actions/workflows/deliver.yml/dispatches" % public_repo,
-        data=body, method="POST",
-        headers={"Authorization": "Bearer %s" % dispatch_token,
-                 "Accept": "application/vnd.github+json",
-                 "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            print("重派成功 HTTP %d（第 %d 次）" % (resp.status, n))
-            return 0
-    except urllib.error.HTTPError as e:
-        print("::warning::重派失败 HTTP %d：%s" % (e.code, e.read()[:300]))
-        return 1
-    except Exception as e:  # noqa: BLE001
-        print("::warning::重派异常：%s" % e)
-        return 1
+    for i, tok in enumerate(tokens):
+        if not tok or tok in seen:
+            continue
+        seen.add(tok)
+        req = urllib.request.Request(
+            "https://api.github.com/repos/%s/actions/workflows/deliver.yml/dispatches" % public_repo,
+            data=body, method="POST",
+            headers={"Authorization": "Bearer %s" % tok,
+                     "Accept": "application/vnd.github+json",
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return True, "第 %d 把令牌 HTTP %d" % (i + 1, resp.status)
+        except urllib.error.HTTPError as e:
+            detail = "第 %d 把令牌 HTTP %d：%s" % (i + 1, e.code, e.read()[:200])
+        except Exception as e:  # noqa: BLE001
+            detail = "第 %d 把令牌异常：%s" % (i + 1, e)
+    return False, detail
 
 
 def main(argv=None):
