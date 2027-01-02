@@ -13,11 +13,19 @@ name: deliver-reconcile
 #   确实没发出去、无 inflight 锁、自动重派未超 3 次 → 等 15 分钟后重派一次。
 # 已发出的书一律不重派。
 # 派发用本工作流自带的 github.token（需 actions:write）；SYNC_TOKEN 只保证 content 权限。
+#
+# 除了在 deliver.yml 失败后自动跑，也留了手动入口（workflow_dispatch）：
+# 只想看「现在会判成什么」时不传日期，只跑 plan，不会真去重派（plan=none 时）。
 
 on:
   workflow_run:
     workflows: ["kindle-daily-deliver"]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 只检查指定日期（2027-01-02 格式，留空=今天）
+        required: false
 
 permissions:
   contents: read
@@ -29,18 +37,18 @@ concurrency:
 
 jobs:
   reconcile:
-    if: github.event.workflow_run.conclusion == 'failure'
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
       SYNC_REPO: ${{ secrets.SYNC_REPO }}
     steps:
-      - name: 取公开仓脚本
+      - name: 取公开仓脚本（自动跑时对齐失败那轮的分支）
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.event.workflow_run.head_repository.full_name }}
-          ref: ${{ github.event.workflow_run.head_branch }}
+          repository: ${{ github.event.workflow_run.head_repository.full_name || github.repository }}
+          ref: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           fetch-depth: 1
 
       - name: 取私有仓数据（账本 / 期号状态 / 锁）
@@ -48,7 +56,9 @@ jobs:
 
       - name: 判定该补哪一半
         id: plan
-        run: python3 scripts/reconcile_after_failure.py plan --private work >> "$GITHUB_OUTPUT"
+        env:
+          CHECK_DATE: ${{ inputs.date }}
+        run: python3 scripts/reconcile_after_failure.py plan --private work ${CHECK_DATE:+--date "$CHECK_DATE"} >> "$GITHUB_OUTPUT"
 
       - name: 补记账（已发出但账本没落）
         if: steps.plan.outputs.plan == 'ledger'
@@ -63,6 +73,7 @@ jobs:
       - name: 摘要
         if: always()
         run: |
-          echo "plan=${{ steps.plan.outputs.plan }}"
-          echo "reason=${{ steps.plan.outputs.reason }}"
-          echo "attempts=${{ steps.plan.outputs.attempts }}"
+          echo "date=${{ steps.plan.outputs.date }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "plan=${{ steps.plan.outputs.plan }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "reason=${{ steps.plan.outputs.reason }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "attempts=${{ steps.plan.outputs.attempts }}" >> "$GITHUB_STEP_SUMMARY"
