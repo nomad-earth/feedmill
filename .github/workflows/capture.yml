@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  actions: write   # 兜底哨兵要能 dispatch 本仓 deliver.yml
 
 concurrency:
   group: feed-capture-public
@@ -163,3 +164,15 @@ jobs:
           git -c http.extraheader="$H" pull --rebase -q origin main || true
           git -c http.extraheader="$H" push -q origin HEAD:main
           echo "已推回私有仓库"
+
+      - name: 兜底哨兵（今天未送达就补一次投递）
+        # 2027-01-02 事故后加的：投递那条链自己挂了 GitHub cron，实测长期不触发，
+        # 一次构建失败就等于当天静默。抓取这条链是外部定时器在打、跑得勤，
+        # 让它每次跑完顺手看一眼私有仓的 last-success-date，没送到就 dispatch 一次。
+        # 能不能真发仍由 deliver.yml 的 gate + 跨仓锁决定（当日去重、抢锁都在那边）。
+        if: always()
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          SYNC_REPO: ${{ secrets.SYNC_REPO }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/sentinel_dispatch.py"
