@@ -18,7 +18,7 @@ import delivery_verdict as dv  # noqa: E402
 
 def row(i, total, error=None):
     r = {"time": "2026-12-22 07:15:00", "path": "sendmail", "part_index": i,
-         "parts_total": total, "to": ["me@kindle.com"], "attachments": []}
+         "parts_total": total, "to": ["me@example.com"], "attachments": []}
     if error:
         r["error"] = error
     return r

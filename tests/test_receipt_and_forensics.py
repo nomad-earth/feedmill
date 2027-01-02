@@ -35,25 +35,25 @@ class ReceiptTest(unittest.TestCase):
 
     def test_three_parts_are_appended_not_overwritten(self):
         for i in (1, 2, 3):
-            cs._write_receipt(None, ["me@kindle.com"], "sendmail",
+            cs._write_receipt(None, ["me@example.com"], "sendmail",
                               part_index=i, parts_total=3)
         rows = self._rows()
         self.assertEqual([r["part_index"] for r in rows], [1, 2, 3])
         self.assertEqual({r["parts_total"] for r in rows}, {3})
-        self.assertEqual(rows[0]["to"], ["me@kindle.com"])
+        self.assertEqual(rows[0]["to"], ["me@example.com"])
 
     def test_error_row_is_kept_for_verdict(self):
-        cs._write_receipt(None, ["me@kindle.com"], "sendmail", part_index=2,
+        cs._write_receipt(None, ["me@example.com"], "sendmail", part_index=2,
                           parts_total=3, error="SMTPDataError: 550 rejected")
         rows = self._rows()
         self.assertEqual(len(rows), 1)
         self.assertIn("550", rows[0]["error"])
 
     def test_single_part_defaults(self):
-        cs._write_receipt(None, "me@kindle.com", "send_message")
+        cs._write_receipt(None, "me@example.com", "send_message")
         rows = self._rows()
         self.assertEqual((rows[0]["part_index"], rows[0]["parts_total"]), (1, 1))
-        self.assertEqual(rows[0]["to"], ["me@kindle.com"])
+        self.assertEqual(rows[0]["to"], ["me@example.com"])
 
     def test_to_addr_is_recipient_not_sender(self):
         # SMTP.send_message(msg, from_addr, to_addrs)：args[1] 才是收件人（D-3）

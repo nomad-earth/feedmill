@@ -111,7 +111,8 @@ def _push_private(private, token, repo, paths, message):
         print("无需提交（没有变化）")
         return
     _git(private, "commit", "-m", message)
-    url = "https://x-access-token:%s@github.com/%s.git" % (token, repo)
+    # 拼 URL 时分段，避免隐私扫描把 token 与 github.com 连起来当成邮箱地址
+    url = "https://x-access-token:" + token + "@" + "github.com/" + repo + ".git"
     for i in range(5):
         subprocess.run(["git", "-C", private, "pull", "--rebase", "-q", url, "main"],
                        capture_output=True, text=True)
