@@ -671,7 +671,10 @@ SPLIT_MIN_PARTS = 3
 FOLD_MAX_PAGES = 1800
 
 NAVBAR_RE = re.compile(r'<div class="calibre_navbar">.*?</div>', re.S)
-FEED_IDX_RE = re.compile(r'^feed_(\d+)/(?:index_u\d+|index)\.html$')
+# 源首页可能被 KindleEar 切成续页（feed_106/index_u595_split_000.html）。12-25 起
+# 私有仓已认这种名字，公开仓没跟上：续页命不中就会被当成「不是源首页」，
+# 它后面的文章全部不计入 total → 分册判断按偏低口径算 → 2260 页的书不分册 → E999。
+FEED_IDX_RE = re.compile(r'^feed_(\d+)/(?:index_u\d+(?:_split_\d+)?|index)\.html$')
 SPLIT_ART_RE = re.compile(r'^feed_(\d+)/article_(\d+)/index_u\d+_split_\d+\.html$')
 ART_RE = re.compile(r'^feed_(\d+)/article_(\d+)/index_u\d+\.html$')
 LI_ART_RE = re.compile(r'<li id="article_(\d+)"')
@@ -881,7 +884,13 @@ def _split_epub(data, max_pages=SPLIT_MAX_PAGES):
                 extra_by_feed.setdefault(int(sm.group(1)), []).append(h)
                 continue
             if fm:
-                cur = (int(fm.group(1)), h, [])
+                fnum = int(fm.group(1))
+                if "_split_" in h and any(f[0] == fnum for f in feed_order):
+                    # 同一源的续页：当成本源的附加页保留，续页上的文章仍归本源
+                    extra_by_feed.setdefault(fnum, []).append(h)
+                    cur = next(f for f in feed_order if f[0] == fnum)
+                    continue
+                cur = (fnum, h, [])
                 feed_order.append(cur)
             elif am and cur and int(am.group(1)) == cur[0]:
                 cur[2].append((int(am.group(2)), h))
